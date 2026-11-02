@@ -2547,6 +2547,7 @@ pub fn run() {
             generate_preview_for_path,
             mcp_bridge::mcp_reply,
             mcp_bridge::mcp_ready,
+            mcp_bridge::mcp_log,
             generate_preset_preview,
             generate_uncropped_preview,
             get_log_file_path,

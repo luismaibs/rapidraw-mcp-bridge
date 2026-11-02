@@ -33,6 +33,21 @@ pub fn mcp_reply(window: tauri::Window, id: String, result: Value) {
 #[path = "../../mcp/src/wire.rs"]
 mod wire;
 
+#[cfg(windows)]
+#[path = "../../mcp/src/bridge_log.rs"]
+mod bridge_log;
+
+/// The editor window writes into the same bridge.log (timings, window visibility, state mismatches).
+#[tauri::command]
+pub fn mcp_log(window: tauri::Window, text: String) {
+    if window.label() == "main" {
+        #[cfg(windows)]
+        bridge_log::editor(&text);
+        #[cfg(not(windows))]
+        let _ = text;
+    }
+}
+
 /// Path rules for what an external agent may touch: only inside the configured roots.
 #[cfg(windows)]
 mod guard {
@@ -231,6 +246,7 @@ pub fn start(app: tauri::AppHandle) {
         return;
     };
     let name = wire::pipe_name(&key);
+    bridge_log::editor(&format!("bridge starting, {} allowed folder(s)", roots.len()));
     tauri::async_runtime::spawn(async move {
         let first = ServerOptions::new()
             .first_pipe_instance(true)
@@ -240,19 +256,23 @@ pub fn start(app: tauri::AppHandle) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("MCP pipe: {e}");
+                bridge_log::editor(&format!("bridge NOT listening, cannot create the pipe: {e}"));
                 return;
             }
         };
+        bridge_log::editor("bridge listening");
         loop {
             // A fresh instance is always listening while the previous client is served.
             let mut pipe = next;
-            if pipe.connect().await.is_err() {
+            if let Err(e) = pipe.connect().await {
+                bridge_log::editor(&format!("bridge STOPPED: pipe connect failed: {e}"));
                 break;
             }
             next = match ServerOptions::new().reject_remote_clients(true).create(&name) {
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("MCP pipe: {e}");
+                    bridge_log::editor(&format!("bridge STOPPED: cannot open the next pipe instance: {e}"));
                     break;
                 }
             };
@@ -262,7 +282,16 @@ pub fn start(app: tauri::AppHandle) {
                 Ok::<_, Error>(serde_json::from_slice::<Value>(&data)?)
             })
             .await;
+            match &received {
+                Err(_) => bridge_log::editor("client rejected: no valid request within 4 s (authentication or read)"),
+                Ok(Err(e)) => bridge_log::editor(&format!("client rejected: {e}")),
+                Ok(Ok(_)) => {}
+            }
             if let Ok(Ok(cmd)) = received {
+                let call = cmd["call"].as_str().unwrap_or("-").to_string();
+                let op_name = cmd["op"].as_str().unwrap_or("?").to_string();
+                let began = std::time::Instant::now();
+                bridge_log::editor(&format!("{call} {op_name} received"));
                 let dispatch = async {
                     let op = cmd["op"].as_str().unwrap_or("").to_string();
                     if !wire::OPS.contains(&op.as_str()) {
@@ -270,6 +299,7 @@ pub fn start(app: tauri::AppHandle) {
                     }
                     let mut args: Map<String, Value> = cmd.as_object().cloned().unwrap_or_default();
                     args.remove("op");
+                    args.remove("call");
 
                     if op == "list_folders" {
                         return list_folders(&roots, &args);
@@ -320,6 +350,9 @@ pub fn start(app: tauri::AppHandle) {
 
                     // The editor may still be starting (an agent can be the one that opened it).
                     let waited = std::time::Instant::now();
+                    if !UI_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                        bridge_log::editor(&format!("{call} {op} waiting for the editor window to register"));
+                    }
                     while !UI_READY.load(std::sync::atomic::Ordering::SeqCst) {
                         if waited.elapsed() > Duration::from_secs(90) {
                             return Err(Error::other("RapidRAW is still starting; retry in a moment"));
@@ -333,12 +366,18 @@ pub fn start(app: tauri::AppHandle) {
                     app.emit_to(
                         "main",
                         "rapidraw-mcp-request",
-                        json!({"id": id, "op": op, "args": args}),
+                        json!({"id": id, "op": op, "call": call, "args": args}),
                     )
                     .map_err(Error::other)?;
                     let mut reply = timeout(Duration::from_secs(wire::op_timeout(&op)), rx)
                         .await
-                        .map_err(|_| Error::other("Editor timeout; inspect state before retry"))?
+                        .map_err(|_| {
+                            bridge_log::editor(&format!(
+                                "{call} {op} TIMEOUT after {} s: the editor window never answered; its work may still be running",
+                                wire::op_timeout(&op)
+                            ));
+                            Error::other("Editor timeout; inspect state before retry")
+                        })?
                         .map_err(Error::other)?;
 
                     // The editor reports intent; the disk decides what actually happened.
@@ -368,18 +407,33 @@ pub fn start(app: tauri::AppHandle) {
                 };
                 let result: Result<Value> = dispatch.await;
                 PENDING.lock().unwrap().take();
+                let summary = match &result {
+                    Ok(v) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or("")),
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => format!("bridge error: {e}"),
+                };
+                bridge_log::editor(&format!(
+                    "{call} {op_name} replied in {} ms: {summary}",
+                    began.elapsed().as_millis()
+                ));
                 let value = result.unwrap_or_else(|e| json!({"error": e.to_string()}));
                 let bytes = serde_json::to_vec(&value).unwrap_or_default();
                 let payload: &[u8] = if bytes.len() > wire::MAX_REPLY {
+                    bridge_log::editor(&format!("{call} {op_name} reply of {} bytes exceeds the bridge limit", bytes.len()));
                     br#"{"error":"Reply too large for the bridge; request a smaller result"}"#
                 } else {
                     &bytes
                 };
-                let _ = timeout(
+                match timeout(
                     Duration::from_secs(5),
                     wire::write_frame(&mut pipe, payload, wire::MAX_REPLY),
                 )
-                .await;
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: {e}")),
+                    Err(_) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: client did not read it in 5 s")),
+                }
             }
             // Drain the response before disconnecting (DisconnectNamedPipe discards unread bytes).
             let mut ack = [0; 1];

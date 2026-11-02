@@ -34,9 +34,23 @@ export interface McpHandlers {
 }
 
 type Args = Record<string, any>;
-type Request = { id: string; op: string; args: Args };
+type Request = { id: string; op: string; call?: string; args: Args };
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Written to %APPDATA%\RapidRAW-MCP\bridge.log next to the server's own lines.
+const note = (text: string) => {
+  void invoke('mcp_log', { text }).catch(() => {});
+};
+
+// A timer that fires much later than asked means the window is being throttled (hidden or minimized).
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const started = performance.now();
+    setTimeout(() => {
+      const late = performance.now() - started - ms;
+      if (late > 1500) note(`timer ${ms} ms fired ${Math.round(late)} ms late (window ${document.visibilityState})`);
+      resolve();
+    }, ms);
+  });
 const norm = (p: string) => p.replace(/\//g, '\\').toLowerCase();
 const MAX_PAGE = 500;
 const MAX_REPLY_BASE64 = 2_900_000;
@@ -910,6 +924,21 @@ export function useMcpBridge(handlers: McpHandlers) {
           });
           await h.handleImageSelect(image.path, true);
           const s = await waitReady(image.path);
+          // Diagnostic: the editor can report ready with adjustments that predate the saved sidecar.
+          try {
+            await sleep(400);
+            const meta: any = await invoke(Invokes.LoadMetadata, { path: image.path });
+            const saved = meta?.adjustments && !meta.adjustments.is_null ? normalizeLoadedAdjustments(meta.adjustments) : INITIAL_ADJUSTMENTS;
+            const sameRevision = revisionOf(saved) === revisionOf(editor().adjustments);
+            if (!sameRevision) {
+              note(
+                `open_photo MISMATCH ${relPath(root, image.path)}: editor masks=${(editor().adjustments.masks || []).length} ` +
+                  `sidecar masks=${(saved.masks || []).length} (editor state differs from the saved sidecar)`,
+              );
+            }
+          } catch (e) {
+            note(`open_photo sync check failed: ${String(e)}`);
+          }
           return { ...summary(root, image), width: s.width, height: s.height, revision: revisionOf(editor().adjustments) };
         }
 
@@ -1646,12 +1675,17 @@ export function useMcpBridge(handlers: McpHandlers) {
 
     const listener = listen<Request>('rapidraw-mcp-request', async ({ payload }) => {
       if (disposed) return;
+      const call = payload.call ?? '-';
+      const began = performance.now();
+      const active = editor().selectedImage;
+      note(`${call} ${payload.op} window start (window ${document.visibilityState}, active ${active ? `${relPath(ROOTS[0] ?? '', active.path)} ready=${active.isReady}` : 'none'})`);
       let result: unknown;
       try {
         result = await handle(payload.op, payload.args ?? {});
       } catch (e) {
         result = { error: e instanceof Error ? e.message : String(e) };
       }
+      note(`${call} ${payload.op} window done in ${Math.round(performance.now() - began)} ms${(result as any)?.error ? `: ${(result as any).error}` : ''}`);
       await invoke('mcp_reply', { id: payload.id, result });
     });
     void listener.then(() => invoke('mcp_ready').catch(() => {}));

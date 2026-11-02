@@ -1,3 +1,4 @@
+mod bridge_log;
 mod wire;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -7,7 +8,10 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::Semaphore;
 
 /// Tool input schemas are consumed by many clients and model providers. Keep them plain:
@@ -505,7 +509,14 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
             // 2: no editor yet. Open it for the agent, then wait for its bridge to come up.
             Err(e) if e.raw_os_error() == Some(2) && (launched || started.elapsed() < Duration::from_secs(1)) => {
                 if !launched {
-                    match launch_editor() {
+                    let outcome = launch_editor();
+                    bridge_log::server(match outcome {
+                        Launch::Started => "pipe missing: started MCP RapidRAW",
+                        Launch::AlreadyRunning => "pipe missing: editor already running or being started by another agent",
+                        Launch::StockOpen => "pipe missing: the regular RapidRAW is open (no bridge)",
+                        Launch::NotInstalled => "pipe missing: MCP RapidRAW is not installed next to the server",
+                    });
+                    match outcome {
                         Launch::Started | Launch::AlreadyRunning => launched = true,
                         Launch::StockOpen => {
                             return Err(std::io::Error::other(
@@ -520,6 +531,7 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                     }
                 }
                 if started.elapsed() > Duration::from_secs(90) {
+                    bridge_log::server("gave up: the editor bridge did not come up in 90 s");
                     return Err(std::io::Error::other(
                         "MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1).",
                     ));
@@ -527,12 +539,21 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             Err(e) => {
+                bridge_log::server(&format!(
+                    "pipe open failed after {} ms (os error {:?}): {e}",
+                    started.elapsed().as_millis(),
+                    e.raw_os_error()
+                ));
                 return Err(std::io::Error::other(format!(
                     "Editor unavailable. Check that the MCP-enabled RapidRAW is running: {e}"
                 )));
             }
         }
     };
+    let connected = started.elapsed().as_millis();
+    if connected > 1000 {
+        bridge_log::server(&format!("pipe connected after {connected} ms (waited for a free instance or the editor)"));
+    }
     wire::authenticate(&mut pipe, &key, false).await?;
     wire::write_frame(&mut pipe, &serde_json::to_vec(cmd)?, wire::MAX_COMMAND).await?;
     let reply = wire::read_frame(&mut pipe, wire::MAX_REPLY).await?;
@@ -553,14 +574,33 @@ impl Editor {
             _ => return fail("Invalid parameters".into()),
         };
         cmd["op"] = json!(op);
+        // Short id that also travels to the editor, so bridge.log can follow one call across processes.
+        let call = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        cmd["call"] = json!(call);
+        let began = Instant::now();
+        bridge_log::server(&format!("{call} {op} start"));
         // The editor handles one request at a time; queue instead of rejecting short bursts.
         let permit = match tokio::time::timeout(Duration::from_secs(30), self.slot.acquire()).await {
             Ok(Ok(p)) => p,
-            _ => return fail("Busy; retry after the current operation finishes".into()),
+            _ => {
+                bridge_log::server(&format!("{call} {op} refused: busy after 30 s in this server's queue"));
+                return fail("Busy; retry after the current operation finishes".into());
+            }
         };
+        let queued = began.elapsed().as_millis();
         let budget = Duration::from_secs(wire::op_timeout(op) + 15 + 90); // + time to open the editor if needed
         let outcome = tokio::time::timeout(budget, request(&cmd)).await;
         drop(permit);
+        let summary = match &outcome {
+            Ok(Ok(v)) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or("")),
+            Ok(Ok(_)) => "ok".to_string(),
+            Ok(Err(e)) => format!("transport error: {e}"),
+            Err(_) => format!("server budget of {} s elapsed", budget.as_secs()),
+        };
+        bridge_log::server(&format!(
+            "{call} {op} done in {} ms (queued {queued} ms): {summary}",
+            began.elapsed().as_millis()
+        ));
         match outcome {
             Ok(Ok(v)) if v["error"].is_string() => fail(v["error"].as_str().unwrap().into()),
             Ok(Ok(mut v)) => {

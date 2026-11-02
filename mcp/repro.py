@@ -1,0 +1,326 @@
+"""Provoke the failures suspected in the bridge, on disposable copies only.
+
+    python repro.py reopen      # editor state vs saved sidecar after reopening cached photos
+    python repro.py busy        # does a quick call wait behind a long export?
+    python repro.py abandon     # does the editor stay busy after the agent that asked disappears?
+    python repro.py minimized   # do calls slow down or stall while the window is minimized?
+    python repro.py all
+
+Needs the MCP-enabled RapidRAW open. Everything happens in a throwaway folder `_repro-<id>` inside the
+first allowed folder (fresh PNGs plus copies of the RAW files in `raw-copias`); it is deleted at the end.
+The signals worth reading are printed at the end and kept in %APPDATA%\\RapidRAW-MCP\\bridge.log.
+"""
+import ctypes
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+
+EXE = Path(__file__).parent / "target/debug/rapidraw-mcp.exe"
+APPDATA = Path(os.environ["APPDATA"])
+LOG = APPDATA / "RapidRAW-MCP" / "bridge.log"
+
+
+class Session:
+    """One MCP server process, like one agent session."""
+
+    def __init__(self):
+        self.process = subprocess.Popen([EXE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        self.lock = threading.Lock()
+        self.counter = 0
+        self.waiting = {}
+        threading.Thread(target=self._read, daemon=True).start()
+        self._send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                  "clientInfo": {"name": "repro", "version": "1"}})
+        self._send("notifications/initialized", {}, notify=True)
+
+    def _read(self):
+        for line in self.process.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            slot = self.waiting.pop(message.get("id"), None)
+            if slot:
+                slot.put(message)
+
+    def _send(self, method, params, notify=False, timeout=1200):
+        with self.lock:
+            self.counter += 1
+            number = self.counter
+            body = {"jsonrpc": "2.0", "method": method, "params": params}
+            slot = queue.Queue()
+            if not notify:
+                body["id"] = number
+                self.waiting[number] = slot
+            self.process.stdin.write(json.dumps(body) + "\n")
+            self.process.stdin.flush()
+        return None if notify else slot.get(timeout=timeout)
+
+    def call(self, tool, **arguments):
+        """Returns (ok, parsed json or text, seconds)."""
+        started = time.time()
+        reply = self._send("tools/call", {"name": tool, "arguments": arguments})["result"]
+        text = next((c["text"] for c in reversed(reply["content"]) if c["type"] == "text"), "")
+        try:
+            body = json.loads(text)
+        except ValueError:
+            body = text
+        return (not reply.get("isError")), body, time.time() - started
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=5)
+        except Exception:
+            self.process.kill()
+
+    def kill(self):
+        self.process.kill()
+
+
+def png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+
+def make_png(path, w=640, h=480):
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            dx, dy = (x - w / 2) / (w * 0.22), (y - h * 0.55) / (h * 0.38)
+            r, g, b = (205, 215, 255) if dx * dx + dy * dy < 1 else (40 + x // 8, 90 + y // 8, 60)
+            row += bytes((r, g, b))
+        rows.append(bytes(row))
+    with path.open("xb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + png_chunk(b"IDAT", zlib.compress(b"".join(rows))) + png_chunk(b"IEND", b""))
+
+
+def first_root():
+    config = json.loads((APPDATA / "RapidRAW-MCP" / "config.json").read_text(encoding="utf-8"))
+    return Path(config["roots"][0]).resolve(strict=True)
+
+
+def sidecar_masks(photo):
+    """Mask count stored on disk for a photo, or None when there is no sidecar yet."""
+    file = Path(str(photo) + ".rrdata")
+    if not file.exists():
+        return None
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+        return len((data.get("adjustments") or {}).get("masks") or [])
+    except (ValueError, OSError):
+        return None
+
+
+class Workspace:
+    def __init__(self, raws):
+        self.root = first_root()
+        self.name = f"_repro-{secrets.token_hex(3)}"
+        self.dir = self.root / self.name
+        self.dir.mkdir()
+        self.pngs = []
+        for i in range(2):
+            make_png(self.dir / f"p{i}.png")
+            self.pngs.append(f"{self.name}/p{i}.png")
+        self.raws = []
+        source = self.root / "raw-copias"
+        picked = [p for p in sorted(source.glob("*")) if p.suffix.lower() in (".arw", ".cr2", ".dng")][:raws]
+        for p in picked:
+            shutil.copy2(p, self.dir / p.name)
+            self.raws.append(f"{self.name}/{p.name}")
+        self.log_offset = LOG.stat().st_size if LOG.exists() else 0
+
+    def cleanup(self):
+        # The work folder itself, plus the export folders this run asked for (named after it).
+        mine = [self.dir, *self.root.glob(f"{self.name}-out*")]
+        for target in mine:
+            for attempt in range(5):
+                try:
+                    shutil.rmtree(target)
+                    break
+                except OSError:
+                    time.sleep(1)
+            else:
+                print(f"! could not delete {target}; remove it by hand")
+
+    def new_log_lines(self, pattern):
+        if not LOG.exists():
+            return []
+        with LOG.open("rb") as f:
+            f.seek(self.log_offset)
+            text = f.read().decode("utf-8", "replace")
+        return [line for line in text.splitlines() if re.search(pattern, line)]
+
+
+def scenario_reopen(ws):
+    """Cause 1: reopening a cached photo may show editor state older than the saved sidecar."""
+    s = Session()
+    print("== reopen: add a mask, switch photos, come back, compare editor with the sidecar on disk")
+    a, b = ws.pngs
+    assert s.call("open_folder", folder=ws.name)[0]
+    mismatches = 0
+    for i in range(8):
+        ok, body, _ = s.call("open_photo", path=a)
+        assert ok, body
+        ok, made, _ = s.call("add_mask", path=a, name=f"r{i}", sub_masks=[{"type": "radial", "params": {
+            "centerX": 0.5, "centerY": 0.5, "radiusX": 0.2, "radiusY": 0.2, "feather": 0.3}}],
+            adjustments={"exposure": 0.2})
+        assert ok, made
+        s.call("open_photo", path=b)
+        ok, body, _ = s.call("open_photo", path=a)
+        ok, info, _ = s.call("get_photo", path=a)
+        in_editor = info.get("masks")
+        time.sleep(0.8)
+        on_disk = sidecar_masks(ws.root / a)
+        flag = "" if in_editor == on_disk else "   <-- MISMATCH"
+        mismatches += bool(flag)
+        print(f"  round {i}: masks in editor={in_editor} on disk={on_disk} (add_mask said total={made.get('masks_total')}, saved={made.get('saved')}){flag}")
+    s.close()
+    return {"reopen_mismatches": mismatches}
+
+
+def scenario_busy(ws):
+    """Cause 4: a quick read should not wait behind a long export."""
+    print("== busy: export all RAW copies while a second agent asks for status")
+    if not ws.raws:
+        print("  no RAW copies found in raw-copias; skipped")
+        return {}
+    long_run, quick = Session(), Session()
+    assert long_run.call("open_folder", folder=ws.name)[0]
+    result = {}
+
+    def export():
+        result["export"] = long_run.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out", format="jpeg", quality=80)
+
+    t = threading.Thread(target=export)
+    t.start()
+    time.sleep(2)
+    ok, body, took = quick.call("status")
+    print(f"  status during export: ok={ok}, answered after {took:.1f}s")
+    t.join()
+    ok, body, took_export = result["export"]
+    print(f"  export: ok={ok}, took {took_export:.1f}s")
+    long_run.close()
+    quick.close()
+    return {"status_wait_s": round(took, 1), "export_s": round(took_export, 1)}
+
+
+def scenario_abandon(ws):
+    """Cause 2: the agent that asked disappears (client timeout, crash); is the editor still busy?"""
+    print("== abandon: start an export, kill the asking server, then ask for status")
+    if not ws.raws:
+        print("  no RAW copies found in raw-copias; skipped")
+        return {}
+    gone, next_agent = Session(), Session()
+    assert gone.call("open_folder", folder=ws.name)[0]
+    threading.Thread(target=lambda: gone.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out2"), daemon=True).start()
+    time.sleep(2)
+    gone.kill()
+    ok, body, took = next_agent.call("status")
+    print(f"  status after the asker vanished: ok={ok}, answered after {took:.1f}s")
+    next_agent.close()
+    return {"status_after_abandon_s": round(took, 1)}
+
+
+def find_window():
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buffer, 256)
+            if buffer.value.strip() == "RapidRAW":
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return found[0] if found else None
+
+
+def scenario_minimized(ws):
+    """Cause 10: timers and rendering in a minimized WebView may be throttled."""
+    print("== minimized: same short sequence with the window shown, then minimized")
+    hwnd = find_window()
+    if not hwnd:
+        print("  could not find the RapidRAW window; skipped")
+        return {}
+    user32 = ctypes.windll.user32
+    s = Session()
+    a, _ = ws.pngs
+    assert s.call("open_folder", folder=ws.name)[0]
+
+    def sequence():
+        timings = {}
+        for name, tool, args in [
+            ("open_photo", "open_photo", {"path": a}),
+            ("set_adjustments", "set_adjustments", {"path": a, "patch": {"exposure": 0.3}}),
+            ("preview_photo", "preview_photo", {"path": a, "max_dimension": 800}),
+            ("add_mask", "add_mask", {"path": a, "name": "m", "sub_masks": [{"type": "radial", "params": {
+                "centerX": 0.5, "centerY": 0.5, "radiusX": 0.2, "radiusY": 0.2}}], "adjustments": {"exposure": 0.1}}),
+        ]:
+            try:
+                ok, body, took = s.call(*[tool], **args)
+            except queue.Empty:
+                ok, took = False, float("inf")
+            timings[name] = (ok, round(took, 1))
+        return timings
+
+    shown = sequence()
+    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    time.sleep(1.5)
+    hidden = sequence()
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    print("  shown    :", shown)
+    print("  minimized:", hidden)
+    s.close()
+    return {"shown": shown, "minimized": hidden}
+
+
+SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized}
+
+
+def main():
+    choice = sys.argv[1] if len(sys.argv) > 1 else ""
+    names = list(SCENARIOS) if choice == "all" else [choice]
+    if any(n not in SCENARIOS for n in names):
+        print(__doc__)
+        sys.exit(2)
+    ws = Workspace(raws=3 if any(n in ("busy", "abandon") for n in names) else 0)
+    results = {}
+    try:
+        probe = Session()
+        ok, body, _ = probe.call("status")
+        probe.close()
+        if not ok:
+            print("The editor did not answer status:", body)
+            return
+        for name in names:
+            results[name] = SCENARIOS[name](ws)
+    finally:
+        # Let the editor finish whatever is left before deleting its files.
+        time.sleep(3)
+        signals = ws.new_log_lines(r"MISMATCH|late|TIMEOUT|NOT delivered|STOPPED|rejected|refused|gave up|failed")
+        ws.cleanup()
+    print("\n== summary")
+    print(json.dumps(results, indent=2))
+    print(f"\n== warning lines in bridge.log during this run ({len(signals)})")
+    for line in signals[:40]:
+        print(" ", line)
+
+
+if __name__ == "__main__":
+    main()
