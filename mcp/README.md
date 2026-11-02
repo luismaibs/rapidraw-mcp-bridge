@@ -1,0 +1,106 @@
+# RapidRAW MCP connector
+
+Lets an AI agent (Claude Code, Codex, OpenCode, DeepSeek Harness, any stdio MCP client) drive a running
+RapidRAW through its real editor: library, develop, local masks (including AI segmentation),
+previews and export. The agent works on the same state the user sees; manual changes in the
+window are visible to the agent and vice versa.
+
+```
+agent (MCP client) -> rapidraw-mcp.exe (stdio) -> authenticated named pipe -> RapidRAW bridge
+```
+
+## Install (one time)
+
+```powershell
+cd mcp
+cargo build                  # the MCP server
+# build the app once (see "Building" below), then:
+.\install.ps1               # installs "MCP RapidRAW" and registers the agents
+```
+
+`install.ps1` copies the MCP-enabled RapidRAW and the server to
+`%LOCALAPPDATA%\Programs\MCP RapidRAW`, creates `%APPDATA%\RapidRAW-MCP\config.json` (private random secret +
+allowed folders, default `Pictures\RapidRAW-MCP`), registers the server in Claude Code, Codex, OpenCode and
+DeepSeek Harness, and puts a **MCP RapidRAW** shortcut on the Desktop and in the Start menu. Run it again after
+a rebuild. `setup.ps1 -Roots <folder>` allows more folders.
+
+Nothing else is needed afterwards:
+
+- **Agents open the editor by themselves.** When an agent calls a tool and no editor is running, the server
+  starts the installed MCP RapidRAW and waits for it (about 10 s). If the regular RapidRAW is open instead,
+  the call explains it must be closed (it has no bridge and would share the same settings).
+- **Same sessions as RapidRAW.** The app uses the same data folder and settings as the regular RapidRAW
+  (`%APPDATA%\io.github.CyberTimon.RapidRAW`), so your open folders, last session and edits are the same ones.
+  When an agent opens a folder it is saved like a manual "Open folder".
+- RapidRAW and the server both read the config file, so **no client needs environment variables or secrets**
+  (this also works for agents that scrub the environment of the servers they start).
+
+Without a config file RapidRAW behaves exactly like stock RapidRAW: the bridge never starts.
+
+### Client entries (if you register by hand)
+
+| Client | Entry |
+|---|---|
+| Claude Code | `claude mcp add rapidraw --scope user -- "<path>\rapidraw-mcp.exe"` |
+| Codex | `[mcp_servers.rapidraw]` with `command = '<path>\rapidraw-mcp.exe'`, `tool_timeout_sec = 900` |
+| OpenCode | `"mcp": {"rapidraw": {"type": "local", "command": ["<path>\\rapidraw-mcp.exe"], "enabled": true, "timeout": 900000}}` |
+| DeepSeek Harness | entry in `~/.dsh/profiles/desktop/cordis.patch.yml`: `- id: mcp-rapidraw`, `name: '@deepseek-ai/dsh-mcp-client'`, `config: {serverName: rapidraw, transport: stdio, command: '<path>\rapidraw-mcp.exe', toolCallTimeoutMs: 900000}` (default tool timeout is 60 s) |
+
+AI masks and exports can take minutes on CPU: keep the tool timeout generous (defaults of 60-120 s
+are too short for text segmentation on a 24 MP photo). DeepSeek Harness forwards tool images to the model only
+when the model accepts image input; `analyze_photo` numbers work either way.
+
+## Safety model
+
+- Only the folders in `config.json` are reachable. Relative paths resolve against the first folder;
+  absolute paths must be inside an allowed folder. `..`, other drives and non-image files are refused.
+- Exports go to a subfolder and are refused if that folder holds the originals.
+- `trash_photos` needs an explicit list (max 200) and reports per file whether the file really left the disk.
+- Edits are non-destructive RapidRAW sidecars; originals are never rewritten.
+- Mutating tools verify the saved result (rating/flag/color/tags re-read from metadata, adjustments
+  compared with the persisted sidecar, export checked on disk) instead of trusting the UI.
+- `set_adjustments` can carry `expected_revision` to refuse edits on a photo that changed meanwhile.
+
+## For agents that cannot see images
+
+Every `preview_photo` carries an `analysis` block (mean RGB, luminance percentiles, clipped
+shadows/highlights, saturation, warm/cool balance, 3x3 luminance map) and `analyze_photo` returns the
+same without an image, optionally for a region or **inside vs outside a mask** (coverage, bounding box,
+centroid). `mask_overlay` also includes those mask statistics. A vision model gets the picture *and* the numbers.
+
+## Tools (35)
+
+Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
+`get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
+`copy_adjustments`, `paste_adjustments`, `set_view`.
+Develop: `describe_adjustments`, `get_adjustments`, `set_adjustments`, `reset_adjustments`, `undo`,
+`redo`, `transform_photo` (rotate/flip/straighten/crop), `auto_adjust`, `list_presets`, `apply_preset`.
+Seeing: `preview_photo` (after/before/side_by_side, zoomed region), `analyze_photo`.
+Masks: `list_masks`, `add_mask` (linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text,
+ai-face), `update_mask`, `delete_mask`, `mask_overlay`.
+Output: `export_photos`, `cancel_export`.
+
+## Checks
+
+```powershell
+python smoke.py            # handshake, 35 tools, disconnected error path
+python smoke.py --live     # full integrated suite against the running editor
+python stress.py raw-copias  # 4 parallel clients, no crossed responses
+python client.py <tool> '<json>'   # one-off call; SAVE_IMAGE=out.jpg keeps the returned image
+```
+
+## Known limits
+
+- Windows only (named pipe). One editor request at a time; the server queues, the editor serializes.
+- Text-prompt AI masks run on the CPU when the GPU provider fails (about 2 minutes for 24 MP).
+- `ai-face` sometimes misses a face (seen on a veiled bride); add a brush component to cover it.
+  `ai-foreground` can return no mask; the tool warns and `mask_overlay` shows it. A text prompt works as a fallback.
+- Coordinates for masks and crops are fractions of the oriented, uncropped image.
+- Virtual copies and library import are not exposed.
+
+## Building (this PC)
+
+Build with `RUSTUP_TOOLCHAIN=stable`, `CARGO_TARGET_DIR=C:\rr-target2`, `CARGO_BUILD_JOBS=2` and
+`npx tauri build --debug --no-bundle`. The pinned 1.98 toolchain gets blocked by Windows app control, and
+with 7 GB of RAM the build needs the regular RapidRAW closed. The result is a debug-profile build
+(optimized, no LTO, no auto-update); it is the same code as RapidRAW plus the bridge.

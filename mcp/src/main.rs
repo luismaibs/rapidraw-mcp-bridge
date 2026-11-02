@@ -1,0 +1,699 @@
+mod wire;
+use rmcp::{
+    ServerHandler, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
+    schemars, tool, tool_router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+
+/// Tool input schemas are consumed by many clients and model providers. Keep them plain:
+/// every property is an object with an explicit `type`, and optional fields are not `["x","null"]`.
+fn flatten_schema(schema: &mut schemars::Schema) {
+    let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, prop) in props.iter_mut() {
+        let untyped = prop.is_boolean()
+            || (prop.is_object()
+                && prop.get("type").is_none()
+                && prop.get("anyOf").is_none()
+                && prop.get("$ref").is_none());
+        if untyped {
+            let mut plain = serde_json::Map::new();
+            match name.as_str() {
+                "sub_masks" => {
+                    plain.insert("type".into(), json!("array"));
+                    plain.insert("items".into(), json!({"type": "object"}));
+                }
+                "zoom" => {
+                    plain.insert("type".into(), json!(["string", "number"]));
+                }
+                _ => {
+                    plain.insert("type".into(), json!("object"));
+                }
+            }
+            if let Some(description) = prop.get("description") {
+                plain.insert("description".into(), description.clone());
+            }
+            *prop = Value::Object(plain);
+        }
+        if let Some(types) = prop.get("type").and_then(Value::as_array).cloned() {
+            let kept: Vec<Value> = types.into_iter().filter(|t| t != "null").collect();
+            prop["type"] = if kept.len() == 1 { kept[0].clone() } else { Value::Array(kept) };
+        }
+    }
+}
+
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Empty {}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Photo {
+    /// Image path relative to the first allowed folder (forward slashes), or absolute inside an allowed folder.
+    path: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Folder {
+    /// Folder relative to the work folder; "." is the work folder itself.
+    folder: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Paths {
+    /// Image paths relative to the work folder.
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct ListPhotos {
+    /// "visible" (default, respects the active filters and sort) or "all".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u32>,
+    /// Page size, at most 500 (default 100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct SelectPhotos {
+    /// Explicit photos to select. Takes precedence over scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<Vec<String>>,
+    /// "visible" freezes the currently filtered list, "all" the whole folder, "none" clears.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Rating {
+    paths: Vec<String>,
+    /// Absolute rating from 0 (unrated) to 5. A rating above 0 clears a reject flag.
+    stars: u8,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Flag {
+    paths: Vec<String>,
+    /// "pick", "reject", or null to clear the flag.
+    flag: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Color {
+    paths: Vec<String>,
+    /// "red", "yellow", "green", "blue", "purple", or null to remove the label.
+    color: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Filter {
+    /// Reset every filter before applying the other fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clear: Option<bool>,
+    /// Star threshold 0-5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rating: Option<u8>,
+    /// "gte" (at least), "eq" or "lte".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rating_operator: Option<String>,
+    /// Color labels to show; empty list shows all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    colors: Option<Vec<String>>,
+    /// "all", "rawOnly" or "nonRawOnly".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_status: Option<String>,
+    /// "all", "editedOnly" or "uneditedOnly".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited_status: Option<String>,
+    /// "all", "picked", "excludeRejected" or "rejected".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flag_status: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct View {
+    /// "fit" or a number where 1 is 100%.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zoom: Option<Value>,
+    /// "off", "toggle", "vertical", "horizontal" or "sideBySide".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct SetAdjustments {
+    path: String,
+    /// Partial adjustments; objects merge, arrays and scalars replace.
+    patch: Value,
+    /// Revision from get_adjustments; the call fails if the photo changed since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Preview {
+    path: String,
+    /// Longest side in pixels, 200-2400 (default 1200).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+    /// "after" (default, current edit), "before" (original, keeping crop/rotation) or "side_by_side".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<String>,
+    /// Zoomed crop as fractions of the rendered image: {x, y, width, height}, each 0-1.
+    /// With max_dimension at 2400 a small region approximates a 100% inspection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct AddMask {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Components combined in order. Each: {type, mode?, invert?, opacity?, params?}.
+    /// type: linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text, ai-face.
+    /// mode: additive (default), subtractive, intersect.
+    /// Coordinates are fractions (0-1) of the oriented, uncropped image.
+    /// linear params: startX, startY, endX, endY, range. radial params: centerX, centerY,
+    /// radiusX, radiusY (fractions of width), rotation (degrees), feather 0-1.
+    /// brush params: lines [{tool: brush|eraser, size (fraction of long edge), feather 0-1,
+    /// points [{x, y}]}]. ai-subject params: box {x1, y1, x2, y2}. ai-text params: prompt.
+    /// ai-face params: parts among faceSkin, bodySkin, hair, eyebrows, eyeWhites, iris, etc.
+    /// ai-* also accept grow and feather.
+    sub_masks: Value,
+    /// Local adjustments applied through the mask (same names as global ones, e.g. temperature,
+    /// tint, saturation, exposure, highlights, hsl). Defaults leave the pixels untouched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjustments: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invert: Option<bool>,
+    /// Mask strength 0-100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct UpdateMask {
+    path: String,
+    mask_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjustments: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invert: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible: Option<bool>,
+    /// Component edits: [{id, mode?, invert?, opacity?, visible?, params?, add_lines?, clear_lines?}].
+    /// add_lines appends brush/eraser strokes to refine a selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_masks: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct MaskRef {
+    path: String,
+    mask_id: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct MaskOverlay {
+    path: String,
+    mask_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Export {
+    paths: Vec<String>,
+    /// Destination folder inside the work folder (default "exports"). Must not hold the originals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subfolder: Option<String>,
+    /// "jpeg" (default), "png", "tiff" or "webp".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
+    /// JPEG quality 1-100 (default 92).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<u8>,
+    /// Resize so the long edge is at most this many pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filename_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_metadata: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strip_gps: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct OptFolder {
+    /// Folder to inspect (relative to the first allowed folder, or absolute inside an allowed one). Omit to list the allowed root folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Analyze {
+    path: String,
+    /// "after" (default, current edit) or "before" (original, keeping crop/rotation). Ignored with mask_id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<String>,
+    /// Restrict to a region: fractions {x, y, width, height}, each 0-1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<Value>,
+    /// Also report coverage, bounding box and colors inside vs outside this mask (active photo only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask_id: Option<String>,
+    /// Analysis resolution, longest side 200-1200 (default 600).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Transform {
+    path: String,
+    /// Quarter turns clockwise, 0-3 (absolute, not cumulative).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotate_steps: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flip_horizontal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flip_vertical: Option<bool>,
+    /// Horizon straightening in degrees, -45..45 (the crop follows automatically).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    straighten_degrees: Option<f64>,
+    /// Crop as fractions {x, y, width, height} of the oriented image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crop: Option<Value>,
+    /// Centered crop with this width/height ratio (e.g. 1.5 for 3:2, 0.8 for 4:5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<f64>,
+    /// Remove any crop and aspect ratio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clear_crop: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct AutoAdjust {
+    path: String,
+    /// "subtle", "normal" (default) or "strong".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Tags {
+    paths: Vec<String>,
+    /// Tags to add (free text, for example "ceremony").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    add: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remove: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct ApplyPreset {
+    path: String,
+    /// Preset id or exact name from list_presets.
+    preset: String,
+}
+
+#[derive(Clone)]
+struct Editor {
+    slot: Arc<Semaphore>,
+}
+
+/// What happened when we tried to bring the editor up for an agent.
+#[cfg(windows)]
+enum Launch {
+    Started,
+    AlreadyRunning,
+    /// The stock RapidRAW is open: it has no bridge, and a second copy would fight over the same settings.
+    StockOpen,
+    NotInstalled,
+}
+
+/// Start the MCP RapidRAW installed next to this server, unless one is already up or starting.
+#[cfg(windows)]
+fn launch_editor() -> Launch {
+    use std::os::windows::process::CommandExt;
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return Launch::NotInstalled;
+    };
+    let app = dir.join("MCP RapidRAW.exe");
+    if !app.is_file() {
+        return Launch::NotInstalled;
+    }
+    let listing = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+        .unwrap_or_default();
+    if listing.contains("\"mcp rapidraw.exe\"") {
+        return Launch::AlreadyRunning;
+    }
+    if listing.contains("\"rapidraw.exe\"") {
+        return Launch::StockOpen;
+    }
+    // Several agents may ask at once: a fresh lock file means someone is already starting it.
+    let lock = std::env::temp_dir().join("rapidraw-mcp-launch.lock");
+    let fresh = std::fs::metadata(&lock)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(60));
+    if fresh {
+        return Launch::AlreadyRunning;
+    }
+    let _ = std::fs::write(&lock, b"");
+    let spawned = std::process::Command::new(&app)
+        .current_dir(&dir)
+        // The editor must not share our stdio: stdout is the MCP protocol channel.
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0000_0008 | 0x0000_0200) // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        .spawn();
+    if spawned.is_ok() { Launch::Started } else { Launch::NotInstalled }
+}
+
+#[cfg(windows)]
+async fn request(cmd: &Value) -> std::io::Result<Value> {
+    let key = wire::key()?;
+    let name = wire::pipe_name(&key);
+    let started = std::time::Instant::now();
+    let mut launched = false;
+    let mut pipe = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+            Ok(p) => break p,
+            // 231: every instance is serving a client; wait for the next one to listen.
+            Err(e) if e.raw_os_error() == Some(231) && started.elapsed() < Duration::from_secs(10) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // 2: no editor yet. Open it for the agent, then wait for its bridge to come up.
+            Err(e) if e.raw_os_error() == Some(2) && (launched || started.elapsed() < Duration::from_secs(1)) => {
+                if !launched {
+                    match launch_editor() {
+                        Launch::Started | Launch::AlreadyRunning => launched = true,
+                        Launch::StockOpen => {
+                            return Err(std::io::Error::other(
+                                "The regular RapidRAW is open and has no agent bridge. Close it and retry: MCP RapidRAW will open by itself.",
+                            ));
+                        }
+                        Launch::NotInstalled => {
+                            return Err(std::io::Error::other(format!(
+                                "Editor unavailable. Open MCP RapidRAW (install it with mcp/install.ps1): {e}"
+                            )));
+                        }
+                    }
+                }
+                if started.elapsed() > Duration::from_secs(90) {
+                    return Err(std::io::Error::other(
+                        "MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1).",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "Editor unavailable. Check that the MCP-enabled RapidRAW is running: {e}"
+                )));
+            }
+        }
+    };
+    wire::authenticate(&mut pipe, &key, false).await?;
+    wire::write_frame(&mut pipe, &serde_json::to_vec(cmd)?, wire::MAX_COMMAND).await?;
+    let reply = wire::read_frame(&mut pipe, wire::MAX_REPLY).await?;
+    // Let the editor drain its write before the pipe is torn down.
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut pipe, &[0]).await;
+    Ok(serde_json::from_slice(&reply)?)
+}
+#[cfg(not(windows))]
+async fn request(_: &Value) -> std::io::Result<Value> {
+    Err(std::io::Error::other("Windows bridge required"))
+}
+
+impl Editor {
+    async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
+        let fail = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
+        let mut cmd = match serde_json::to_value(params) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return fail("Invalid parameters".into()),
+        };
+        cmd["op"] = json!(op);
+        // The editor handles one request at a time; queue instead of rejecting short bursts.
+        let permit = match tokio::time::timeout(Duration::from_secs(30), self.slot.acquire()).await {
+            Ok(Ok(p)) => p,
+            _ => return fail("Busy; retry after the current operation finishes".into()),
+        };
+        let budget = Duration::from_secs(wire::op_timeout(op) + 15 + 90); // + time to open the editor if needed
+        let outcome = tokio::time::timeout(budget, request(&cmd)).await;
+        drop(permit);
+        match outcome {
+            Ok(Ok(v)) if v["error"].is_string() => fail(v["error"].as_str().unwrap().into()),
+            Ok(Ok(mut v)) => {
+                let mut content = Vec::new();
+                if let Some(image) = v
+                    .as_object_mut()
+                    .and_then(|o| o.remove("jpeg"))
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                {
+                    content.push(ContentBlock::image(image, "image/jpeg"));
+                }
+                content.push(ContentBlock::text(v.to_string()));
+                CallToolResult::success(content)
+            }
+            Ok(Err(e)) => fail(e.to_string()),
+            Err(_) => fail("Timed out; inspect state before retrying (the operation may have completed)".into()),
+        }
+    }
+}
+
+#[tool_router]
+impl Editor {
+    #[tool(description = "Connection check and live editor state: open folder, visible/total photos, selection, active photo, filters, undo/redo availability. Reflects manual changes made in the UI.")]
+    async fn status(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
+        self.run("status", p).await
+    }
+    #[tool(description = "Open a folder of the work folder in the RapidRAW library (use \".\" for the work folder itself).")]
+    async fn open_folder(&self, Parameters(p): Parameters<Folder>) -> CallToolResult {
+        self.run("open_folder", p).await
+    }
+    #[tool(description = "List photos with rating, flag, color label, edited and raw state. Paged; scope visible follows the active filters.")]
+    async fn list_photos(&self, Parameters(p): Parameters<ListPhotos>) -> CallToolResult {
+        self.run("list_photos", p).await
+    }
+    #[tool(description = "Set the library selection to explicit photos, or freeze the visible/all/none set. Returns exactly what was selected.")]
+    async fn select_photos(&self, Parameters(p): Parameters<SelectPhotos>) -> CallToolResult {
+        self.run("select_photos", p).await
+    }
+    #[tool(description = "Open a photo in the editor and wait until it is loaded. Needed before editing, masks or undo on that photo.")]
+    async fn open_photo(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("open_photo", p).await
+    }
+    #[tool(description = "Read one photo's persisted rating, flag and color; if it is the active photo, also size, revision, history position and mask count.")]
+    async fn get_photo(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("get_photo", p).await
+    }
+    #[tool(description = "Set absolute star ratings (0-5) on photos. Returns per-photo results verified from the saved metadata.")]
+    async fn set_rating(&self, Parameters(p): Parameters<Rating>) -> CallToolResult {
+        self.run("set_rating", p).await
+    }
+    #[tool(description = "Mark photos as pick, reject, or clear the mark. Returns per-photo results verified from the saved metadata.")]
+    async fn set_flag(&self, Parameters(p): Parameters<Flag>) -> CallToolResult {
+        self.run("set_flag", p).await
+    }
+    #[tool(description = "Set or clear the color label of photos. Returns per-photo results verified from the saved metadata.")]
+    async fn set_color(&self, Parameters(p): Parameters<Color>) -> CallToolResult {
+        self.run("set_color", p).await
+    }
+    #[tool(description = "Change the library filters (stars with operator, color labels, raw/edited/flag status). Returns the filters and how many photos remain visible.")]
+    async fn set_filter(&self, Parameters(p): Parameters<Filter>) -> CallToolResult {
+        self.run("set_filter", p).await
+    }
+    #[tool(description = "Send explicitly listed photos (max 200) to the Recycle Bin together with their sidecars. Returns per-file results checked on disk. Never accepts a scope; list the exact files.")]
+    async fn trash_photos(&self, Parameters(p): Parameters<Paths>) -> CallToolResult {
+        self.run("trash", p).await
+    }
+    #[tool(description = "Copy the adjustments of a photo using RapidRAW's copy settings.")]
+    async fn copy_adjustments(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("copy_adjustments", p).await
+    }
+    #[tool(description = "Paste the copied adjustments onto photos using RapidRAW's paste settings (merge or replace).")]
+    async fn paste_adjustments(&self, Parameters(p): Parameters<Paths>) -> CallToolResult {
+        self.run("paste_adjustments", p).await
+    }
+    #[tool(description = "Change editor zoom (\"fit\" or 1 = 100%) and the compare mode.")]
+    async fn set_view(&self, Parameters(p): Parameters<View>) -> CallToolResult {
+        self.run("set_view", p).await
+    }
+    #[tool(description = "Read all global adjustments of the active photo with their current values, the list of keys that differ from default, a revision id, and mask counts. Typical ranges: exposure about -5..5 stops; brightness, contrast, highlights, shadows, whites, blacks, saturation, vibrance, clarity, structure, dehaze, temperature, tint -100..100; sharpness, luma/color noise reduction 0..100.")]
+    async fn get_adjustments(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("get_adjustments", p).await
+    }
+    #[tool(description = "Apply a partial change to the active photo's global adjustments through the editor (history, autosave and live render included). Validates keys and types, rejects stale revisions, and confirms the result was saved. Masks are edited with the mask tools.")]
+    async fn set_adjustments(&self, Parameters(p): Parameters<SetAdjustments>) -> CallToolResult {
+        self.run("set_adjustments", p).await
+    }
+    #[tool(description = "Reset the adjustments of the listed photos to defaults.")]
+    async fn reset_adjustments(&self, Parameters(p): Parameters<Paths>) -> CallToolResult {
+        self.run("reset_adjustments", p).await
+    }
+    #[tool(description = "Undo the last edit step of the active photo and save.")]
+    async fn undo(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("undo", p).await
+    }
+    #[tool(description = "Redo the last undone edit step of the active photo and save.")]
+    async fn redo(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("redo", p).await
+    }
+    #[tool(description = "Render a JPEG you can see: current edit, original, or side by side, optionally a zoomed region. Reports revision, output size and native size of the region.")]
+    async fn preview_photo(&self, Parameters(p): Parameters<Preview>) -> CallToolResult {
+        self.run("preview", p).await
+    }
+    #[tool(description = "List the local masks of the active photo with components, parameters (AI bitmaps omitted) and non-default adjustments.")]
+    async fn list_masks(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+        self.run("list_masks", p).await
+    }
+    #[tool(description = "Create a local mask (geometric, brush or AI segmentation) with optional local adjustments on the active photo. AI components run RapidRAW's segmentation and report when no mask was produced. Always inspect the result with mask_overlay.")]
+    async fn add_mask(&self, Parameters(p): Parameters<AddMask>) -> CallToolResult {
+        self.run("add_mask", p).await
+    }
+    #[tool(description = "Edit a mask: its local adjustments, name, strength, invert, visibility, or its components (change mode, add brush/eraser strokes to refine, adjust geometry).")]
+    async fn update_mask(&self, Parameters(p): Parameters<UpdateMask>) -> CallToolResult {
+        self.run("update_mask", p).await
+    }
+    #[tool(description = "Delete a mask from the active photo.")]
+    async fn delete_mask(&self, Parameters(p): Parameters<MaskRef>) -> CallToolResult {
+        self.run("delete_mask", p).await
+    }
+    #[tool(description = "Return the photo with the mask coverage overlaid in red so selection area and edges can be inspected.")]
+    async fn mask_overlay(&self, Parameters(p): Parameters<MaskOverlay>) -> CallToolResult {
+        self.run("mask_overlay", p).await
+    }
+    #[tool(description = "Export photos with their saved edits into a subfolder of the work folder using RapidRAW's export engine. Returns the files actually written (checked on disk). Originals are never overwritten.")]
+    async fn export_photos(&self, Parameters(p): Parameters<Export>) -> CallToolResult {
+        self.run("export", p).await
+    }
+    #[tool(description = "Discover folders without touching the UI: with no argument lists the allowed root folders; with a folder lists its subfolders and image counts.")]
+    async fn list_folders(&self, Parameters(p): Parameters<OptFolder>) -> CallToolResult {
+        self.run("list_folders", p).await
+    }
+    #[tool(description = "Numbers instead of pictures, for models that cannot see images: mean RGB, luminance percentiles, clipped shadows/highlights, saturation, warm/cool balance and a 3x3 luminance map of the whole photo or a region. With mask_id also the mask coverage, bounding box, and the same stats inside vs outside the mask (for example to check a color cast on a dress).")]
+    async fn analyze_photo(&self, Parameters(p): Parameters<Analyze>) -> CallToolResult {
+        self.run("analyze", p).await
+    }
+    #[tool(description = "Rotate in quarter turns, flip, straighten the horizon, and crop (free fractions, aspect ratio, or clear) on the active photo. Returns the resulting crop in pixels.")]
+    async fn transform_photo(&self, Parameters(p): Parameters<Transform>) -> CallToolResult {
+        self.run("transform", p).await
+    }
+    #[tool(description = "Run the automatic adjustment of RapidRAW on the active photo (subtle, normal or strong). Returns which values changed.")]
+    async fn auto_adjust(&self, Parameters(p): Parameters<AutoAdjust>) -> CallToolResult {
+        self.run("auto_adjust", p).await
+    }
+    #[tool(description = "Add or remove free-text tags on photos. Returns per-photo results verified from the saved metadata.")]
+    async fn set_tags(&self, Parameters(p): Parameters<Tags>) -> CallToolResult {
+        self.run("set_tags", p).await
+    }
+    #[tool(description = "List the presets saved in RapidRAW (id, name, folder, which settings they change).")]
+    async fn list_presets(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
+        self.run("list_presets", p).await
+    }
+    #[tool(description = "Apply a preset by id or name to the active photo at full strength; presets with AI masks are skipped with a warning.")]
+    async fn apply_preset(&self, Parameters(p): Parameters<ApplyPreset>) -> CallToolResult {
+        self.run("apply_preset", p).await
+    }
+    #[tool(description = "Reference of every global adjustment: default, type and slider range, plus structured groups (hsl, colorGrading, ...) and the settings usable inside masks. Read it before building a set_adjustments patch.")]
+    async fn describe_adjustments(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
+        self.run("describe_adjustments", p).await
+    }
+    #[tool(description = "Cancel a running export.")]
+    async fn cancel_export(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
+        self.run("cancel_export", p).await
+    }
+}
+#[rmcp::tool_handler]
+impl ServerHandler for Editor {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "Controls a running RapidRAW through its real editor. Paths are relative to the first allowed folder, or absolute inside any allowed folder (see list_folders). \
+             Workflow: list_folders, open_folder, list_photos, open_photo, preview_photo, set_adjustments or add_mask, \
+             preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
+             undo if worse, export_photos when done. Never edit without checking the result. \
+             If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
+             and the analysis block that every preview carries.",
+        )
+    }
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    Editor {
+        slot: Arc::new(Semaphore::new(1)),
+    }
+    .serve(rmcp::transport::stdio())
+    .await?
+    .waiting()
+    .await?;
+    Ok(())
+}

@@ -3231,12 +3231,12 @@ fn update_metadata_for_paths(
     paths: &[String],
     app_handle: &AppHandle,
     update: impl Fn(&mut ImageMetadata) + Sync,
-) {
+) -> Result<(), String> {
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
     let enable_xmp_sync = settings.enable_xmp_sync.unwrap_or(false);
     let create_xmp_if_missing = settings.create_xmp_if_missing.unwrap_or(false);
 
-    paths.par_iter().for_each(|path| {
+    let failures: Vec<String> = paths.par_iter().filter_map(|path| {
         let (source_path, sidecar_path) = parse_virtual_path(path);
 
         match crate::exif_processing::update_sidecar(&sidecar_path, &source_path, &update) {
@@ -3244,9 +3244,11 @@ fn update_metadata_for_paths(
                 sync_metadata_to_xmp(&source_path, &metadata, create_xmp_if_missing);
             }
             Ok(_) => {}
-            Err(e) => log::error!("Failed to update sidecar for {}: {}", path, e),
+            Err(e) => return Some(format!("Failed to update sidecar for {}: {}", path, e)),
         }
-    });
+        None
+    }).collect();
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
 
 #[tauri::command]
@@ -3268,9 +3270,7 @@ pub fn set_color_label_for_paths(
         if !tags.is_empty() {
             metadata.tags = Some(tags);
         }
-    });
-
-    Ok(())
+    })
 }
 
 #[tauri::command]
@@ -3284,9 +3284,7 @@ pub fn set_rating_for_paths(
         if rating > 0 && metadata.flag == Some(ImageFlag::Reject) {
             metadata.flag = None;
         }
-    });
-
-    Ok(())
+    })
 }
 
 #[tauri::command]
@@ -3297,9 +3295,7 @@ pub fn set_flag_for_paths(
 ) -> Result<(), String> {
     update_metadata_for_paths(&paths, &app_handle, |metadata| {
         metadata.flag = flag;
-    });
-
-    Ok(())
+    })
 }
 
 #[tauri::command]

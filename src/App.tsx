@@ -51,6 +51,7 @@ import { useTauriListeners } from './hooks/useTauriListeners';
 import { transferFiles, useFileOperations } from './hooks/useFileOperations';
 import { useAppContextMenus } from './hooks/useAppContextMenus';
 import { useSortedLibrary } from './hooks/useSortedLibrary';
+import { useMcpBridge } from './hooks/useMcpBridge';
 import { useAppNavigation } from './hooks/useAppNavigation';
 import { useExternalEditSession } from './hooks/useExternalEditSession';
 import ExternalEditBar from './components/ui/ExternalEditBar';
@@ -430,6 +431,16 @@ function App() {
     handleBackToLibrary,
     sortedImageList,
   );
+
+  useMcpBridge({
+    handleImageSelect,
+    handleSelectSubfolder,
+    executeDelete,
+    handleCopyAdjustments,
+    handlePasteAdjustments,
+    handleResetAdjustments,
+    handleZoomChange,
+  });
 
   const {
     handleStartPanorama,

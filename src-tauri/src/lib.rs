@@ -57,6 +57,7 @@ mod lens_blur;
 mod lens_correction;
 mod lut_processing;
 mod mask_generation;
+mod mcp_bridge;
 mod memory_budget;
 mod multi_exposure;
 mod negative_conversion;
@@ -1716,6 +1717,7 @@ async fn save_collage(base64_data: String, first_path_str: String) -> Result<Str
 #[tauri::command]
 async fn generate_preview_for_path(
     path: String,
+    max_dimension: Option<u32>,
     js_adjustments: Value,
     app_handle: tauri::AppHandle,
 ) -> Result<Response, String> {
@@ -1782,6 +1784,10 @@ async fn generate_preview_for_path(
             "generate_preview_for_path",
         )?;
 
+        let final_image = match max_dimension {
+            Some(n) if n > 0 && final_image.width().max(final_image.height()) > n => final_image.thumbnail(n,n),
+            _ => final_image,
+        };
         let (width, height) = final_image.dimensions();
         let rgb_pixels = final_image.to_rgb8().into_vec();
 
@@ -2116,6 +2122,8 @@ pub fn run() {
                     }
         })
         .setup(move |app| {
+            #[cfg(windows)]
+            mcp_bridge::start(app.handle().clone());
             #[cfg(feature = "tethering")]
             {
                 std::thread::spawn(|| {
@@ -2537,6 +2545,8 @@ pub fn run() {
             apply_adjustments,
             subscribe_analytics,
             generate_preview_for_path,
+            mcp_bridge::mcp_reply,
+            mcp_bridge::mcp_ready,
             generate_preset_preview,
             generate_uncropped_preview,
             get_log_file_path,
