@@ -15,6 +15,16 @@ pub const OPS: &[&str] = &[
     "list_presets", "apply_preset", "describe_adjustments", "list_folders", "select_dress",
 ];
 
+/// Version of the request/reply contract between the server and the editor bridge. A server sending a
+/// different number is refused with a message that says which side to update.
+pub const PROTOCOL: u32 = 2;
+
+/// Operations that only read state or stop work. They are answered at once, even while a long job holds
+/// the editor; everything else waits its turn.
+pub fn is_immediate(op: &str) -> bool {
+    matches!(op, "status" | "list_folders" | "cancel_export")
+}
+
 /// Seconds the editor may take for an operation. Long operations get a larger budget.
 pub fn op_timeout(op: &str) -> u64 {
     match op {

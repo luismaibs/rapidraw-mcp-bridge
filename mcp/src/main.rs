@@ -1,4 +1,6 @@
 mod bridge_log;
+#[cfg(test)]
+mod bridge_core;
 mod wire;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -520,12 +522,12 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                         Launch::Started | Launch::AlreadyRunning => launched = true,
                         Launch::StockOpen => {
                             return Err(std::io::Error::other(
-                                "The regular RapidRAW is open and has no agent bridge. Close it and retry: MCP RapidRAW will open by itself.",
+                                "[stock_rapidraw_open] The regular RapidRAW is open and has no agent bridge. Close it and retry: MCP RapidRAW will open by itself.",
                             ));
                         }
                         Launch::NotInstalled => {
                             return Err(std::io::Error::other(format!(
-                                "Editor unavailable. Open MCP RapidRAW (install it with mcp/install.ps1): {e}"
+                                "[editor_not_installed] Open MCP RapidRAW by hand, or install it with mcp/install.ps1: {e}"
                             )));
                         }
                     }
@@ -533,7 +535,7 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                 if started.elapsed() > Duration::from_secs(90) {
                     bridge_log::server("gave up: the editor bridge did not come up in 90 s");
                     return Err(std::io::Error::other(
-                        "MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1).",
+                        "[bridge_not_started] MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1) and read %APPDATA%\\RapidRAW-MCP\\bridge.log.",
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -545,7 +547,7 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                     e.raw_os_error()
                 ));
                 return Err(std::io::Error::other(format!(
-                    "Editor unavailable. Check that the MCP-enabled RapidRAW is running: {e}"
+                    "[editor_not_open] Check that the MCP-enabled RapidRAW is running: {e}"
                 )));
             }
         }
@@ -574,21 +576,28 @@ impl Editor {
             _ => return fail("Invalid parameters".into()),
         };
         cmd["op"] = json!(op);
+        cmd["proto"] = json!(wire::PROTOCOL);
         // Short id that also travels to the editor, so bridge.log can follow one call across processes.
         let call = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         cmd["call"] = json!(call);
         let began = Instant::now();
         bridge_log::server(&format!("{call} {op} start"));
-        // The editor handles one request at a time; queue instead of rejecting short bursts.
-        let permit = match tokio::time::timeout(Duration::from_secs(30), self.slot.acquire()).await {
-            Ok(Ok(p)) => p,
-            _ => {
-                bridge_log::server(&format!("{call} {op} refused: busy after 30 s in this server's queue"));
-                return fail("Busy; retry after the current operation finishes".into());
+        // The editor does one job at a time and this server queues that work; reads such as status skip the
+        // queue (the editor answers them even while a long job runs).
+        let permit = if wire::is_immediate(op) {
+            None
+        } else {
+            match tokio::time::timeout(Duration::from_secs(30), self.slot.acquire()).await {
+                Ok(Ok(p)) => Some(p),
+                _ => {
+                    bridge_log::server(&format!("{call} {op} refused: busy after 30 s in this server's queue"));
+                    return fail("[busy] Another call from this session is still running; retry after it finishes (status shows what the editor is doing).".into());
+                }
             }
         };
         let queued = began.elapsed().as_millis();
-        let budget = Duration::from_secs(wire::op_timeout(op) + 15 + 90); // + time to open the editor if needed
+        // The editor's own limits come first (its turn wait plus the operation), then time to open it if needed.
+        let budget = Duration::from_secs(wire::op_timeout(op) + 120 + 15 + 90);
         let outcome = tokio::time::timeout(budget, request(&cmd)).await;
         drop(permit);
         let summary = match &outcome {
@@ -615,8 +624,12 @@ impl Editor {
                 content.push(ContentBlock::text(v.to_string()));
                 CallToolResult::success(content)
             }
-            Ok(Err(e)) => fail(e.to_string()),
-            Err(_) => fail("Timed out; inspect state before retrying (the operation may have completed)".into()),
+            // Errors that already carry a [code] come from the launcher above; anything else is the pipe breaking.
+            Ok(Err(e)) if e.to_string().starts_with('[') => fail(e.to_string()),
+            Ok(Err(e)) => fail(format!(
+                "[bridge_connection] Lost the connection to the editor: {e}. The operation may have completed; check status before retrying."
+            )),
+            Err(_) => fail("[server_timeout] Timed out waiting for the editor; the operation may have completed, check status before retrying.".into()),
         }
     }
 }

@@ -1,33 +1,5 @@
 use serde_json::{Map, Value, json};
-use std::sync::Mutex;
-use tokio::sync::oneshot;
 
-type Reply = (String, oneshot::Sender<Value>);
-static PENDING: Mutex<Option<Reply>> = Mutex::new(None);
-/// Set once the window has registered its listener; requests before that would be lost.
-static UI_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[tauri::command]
-pub fn mcp_ready(window: tauri::Window) {
-    if window.label() == "main" {
-        UI_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[tauri::command]
-pub fn mcp_reply(window: tauri::Window, id: String, result: Value) {
-    if window.label() != "main" {
-        return;
-    }
-    let mut pending = PENDING.lock().unwrap();
-    if pending
-        .as_ref()
-        .is_some_and(|(expected, _)| expected == &id)
-        && let Some((_, tx)) = pending.take()
-    {
-        let _ = tx.send(result);
-    }
-}
 
 #[cfg(windows)]
 #[path = "../../mcp/src/wire.rs"]
@@ -220,14 +192,234 @@ fn list_folders(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std:
 }
 
 #[cfg(windows)]
+#[path = "../../mcp/src/bridge_core.rs"]
+mod bridge_core;
+
+/// Requests reach the editor as an event on its main window.
+#[cfg(windows)]
+struct MainWindow(tauri::AppHandle);
+
+#[cfg(windows)]
+impl bridge_core::Window for MainWindow {
+    fn deliver(&self, request: Value) -> std::io::Result<()> {
+        use tauri::Emitter;
+        self.0
+            .emit_to("main", "rapidraw-mcp-request", request)
+            .map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(windows)]
+static CORE: std::sync::OnceLock<std::sync::Arc<bridge_core::Core<MainWindow>>> = std::sync::OnceLock::new();
+
+/// The editor window registers once its listener exists. `session` changes whenever the page is reloaded,
+/// which tells the bridge that whatever was in flight is gone.
+#[tauri::command]
+pub fn mcp_ready(window: tauri::Window, session: String) {
+    #[cfg(windows)]
+    if window.label() == "main"
+        && let Some(core) = CORE.get()
+    {
+        core.register(&session);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, session);
+}
+
+#[tauri::command]
+pub fn mcp_reply(window: tauri::Window, id: String, result: Value) {
+    #[cfg(windows)]
+    if window.label() == "main"
+        && let Some(core) = CORE.get()
+    {
+        core.reply(&id, result);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, id, result);
+}
+
+/// Validate one request against the allowed folders, hand it to the editor and check the outcome on disk.
+#[cfg(windows)]
+async fn dispatch(
+    cmd: &Value,
+    call: &str,
+    roots: &[std::path::PathBuf],
+    core: &std::sync::Arc<bridge_core::Core<MainWindow>>,
+) -> std::io::Result<Value> {
+    use std::{io::Error, path::PathBuf};
+    let op = cmd["op"].as_str().unwrap_or("").to_string();
+    if !wire::OPS.contains(&op.as_str()) {
+        return Err(Error::other("Unknown operation"));
+    }
+    // A server that predates the version field is let through; an explicit different number is not.
+    if let Some(proto) = cmd["proto"].as_u64()
+        && proto != u64::from(wire::PROTOCOL)
+    {
+        return Err(Error::other(format!(
+            "[version_mismatch] The MCP server speaks protocol {proto} but this editor speaks {}. Update the older one: \
+             the server is rapidraw-mcp.exe and the editor is MCP RapidRAW.exe (mcp/install.ps1 refreshes both).",
+            wire::PROTOCOL
+        )));
+    }
+    let mut args: Map<String, Value> = cmd.as_object().cloned().unwrap_or_default();
+    for key in ["op", "call", "proto"] {
+        args.remove(key);
+    }
+
+    if op == "list_folders" {
+        return list_folders(roots, &args);
+    }
+
+    let mut sources: Vec<PathBuf> = Vec::new();
+    if let Some(v) = args.get("path").and_then(Value::as_str) {
+        let file = guard::file(roots, v)?;
+        args.insert("path".into(), json!(guard::display(&file)?));
+        sources.push(file);
+    }
+    if let Some(list) = args.get("paths") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| Error::other("paths must be a list"))?;
+        if list.len() > 500 {
+            return Err(Error::other("Too many photos in one request (max 500)"));
+        }
+        let mut resolved = Vec::new();
+        for item in list {
+            let item = item
+                .as_str()
+                .ok_or_else(|| Error::other("paths must be strings"))?;
+            let file = guard::file(roots, item)?;
+            resolved.push(json!(guard::display(&file)?));
+            sources.push(file);
+        }
+        args.insert("paths".into(), Value::Array(resolved));
+    }
+    if let Some(v) = args.get("folder").and_then(Value::as_str) {
+        let dir = guard::folder(roots, v)?;
+        args.insert("folder".into(), json!(guard::display(&dir)?));
+    }
+    let mut export_dir: Option<PathBuf> = None;
+    if op == "export" {
+        let sub = args.get("subfolder").and_then(Value::as_str).unwrap_or("exports");
+        let dir = guard::output(roots, sub, &sources)?;
+        args.insert("output".into(), json!(guard::display(&dir)?));
+        export_dir = Some(dir);
+    }
+    let before = export_dir.as_deref().map(snapshot);
+    let shown_roots: Vec<String> = roots
+        .iter()
+        .map(|r| guard::display(r).unwrap_or_default())
+        .collect();
+    args.insert("root".into(), json!(shown_roots[0]));
+    args.insert("roots".into(), json!(shown_roots));
+
+    let mut reply = core.run(&op, call, args).await?;
+
+    // The editor reports intent; the disk decides what actually happened.
+    if reply.get("error").is_none() {
+        if op == "trash" {
+            let files: Vec<Value> = sources
+                .iter()
+                .map(|f| json!({"path": guard::shown(roots, f), "trashed": !f.exists()}))
+                .collect();
+            reply["files"] = Value::Array(files);
+        }
+        if let (Some(dir), Some(before)) = (export_dir.as_deref(), before) {
+            let after = snapshot(dir);
+            let written: Vec<Value> = after
+                .iter()
+                .filter(|(n, v)| before.get(*n) != Some(v))
+                .map(|(n, (len, _))| {
+                    json!({"file": format!("{}/{}", guard::shown(roots, dir), n.to_string_lossy()), "bytes": len})
+                })
+                .collect();
+            reply["written"] = Value::Array(written);
+        }
+    }
+    Ok(reply)
+}
+
+/// One connected agent: authenticate, read its request, answer it. Runs on its own task, so a slow
+/// operation for one agent never keeps another from being heard.
+#[cfg(windows)]
+async fn serve(
+    mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    key: [u8; 32],
+    roots: std::sync::Arc<Vec<std::path::PathBuf>>,
+    core: std::sync::Arc<bridge_core::Core<MainWindow>>,
+) {
+    use std::{io::Error, time::Duration};
+    use tokio::time::timeout;
+    let received = timeout(Duration::from_secs(4), async {
+        wire::authenticate(&mut pipe, &key, true).await?;
+        let data = wire::read_frame(&mut pipe, wire::MAX_COMMAND).await?;
+        Ok::<_, Error>(serde_json::from_slice::<Value>(&data)?)
+    })
+    .await;
+    match &received {
+        Err(_) => bridge_log::editor("client rejected: no valid request within 4 s (authentication or read)"),
+        Ok(Err(e)) => bridge_log::editor(&format!("client rejected: {e}")),
+        Ok(Ok(_)) => {}
+    }
+    if let Ok(Ok(cmd)) = received {
+        let call = cmd["call"].as_str().unwrap_or("-").to_string();
+        let op_name = cmd["op"].as_str().unwrap_or("?").to_string();
+        let began = std::time::Instant::now();
+        bridge_log::editor(&format!("{call} {op_name} received"));
+        let result = dispatch(&cmd, &call, &roots, &core).await;
+        let summary = match &result {
+            Ok(v) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or("")),
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("bridge error: {e}"),
+        };
+        bridge_log::editor(&format!(
+            "{call} {op_name} replied in {} ms: {summary}",
+            began.elapsed().as_millis()
+        ));
+        let value = result.unwrap_or_else(|e| json!({"error": e.to_string()}));
+        let bytes = serde_json::to_vec(&value).unwrap_or_default();
+        let payload: &[u8] = if bytes.len() > wire::MAX_REPLY {
+            bridge_log::editor(&format!("{call} {op_name} reply of {} bytes exceeds the bridge limit", bytes.len()));
+            br#"{"error":"Reply too large for the bridge; request a smaller result"}"#
+        } else {
+            &bytes
+        };
+        match timeout(Duration::from_secs(5), wire::write_frame(&mut pipe, payload, wire::MAX_REPLY)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: {e}")),
+            Err(_) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: client did not read it in 5 s")),
+        }
+    }
+    // Drain the response before disconnecting (DisconnectNamedPipe discards unread bytes).
+    let mut ack = [0; 1];
+    let _ = timeout(Duration::from_secs(1), tokio::io::AsyncReadExt::read_exact(&mut pipe, &mut ack)).await;
+    let _ = pipe.disconnect();
+}
+
+/// A new pipe instance for the next agent. Never gives up: the bridge must keep listening.
+#[cfg(windows)]
+async fn fresh_instance(name: &str) -> tokio::net::windows::named_pipe::NamedPipeServer {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    loop {
+        match ServerOptions::new().reject_remote_clients(true).create(name) {
+            Ok(pipe) => return pipe,
+            Err(e) => {
+                log::error!("MCP pipe: {e}");
+                bridge_log::editor(&format!("cannot open a pipe instance, retrying: {e}"));
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn start(app: tauri::AppHandle) {
     use std::{
-        io::{Error, Result},
         path::{Path, PathBuf},
+        sync::Arc,
         time::Duration,
     };
-    use tauri::Emitter;
-    use tokio::{net::windows::named_pipe::ServerOptions, time::timeout};
+    use tokio::net::windows::named_pipe::ServerOptions;
     let Ok(config) = wire::config() else {
         return;
     };
@@ -246,13 +438,20 @@ pub fn start(app: tauri::AppHandle) {
         return;
     };
     let name = wire::pipe_name(&key);
-    bridge_log::editor(&format!("bridge starting, {} allowed folder(s)", roots.len()));
+    let core = bridge_core::Core::new(MainWindow(app), bridge_core::Limits::production());
+    let _ = CORE.set(core.clone());
+    let roots = Arc::new(roots);
+    bridge_log::editor(&format!(
+        "bridge starting, {} allowed folder(s), protocol {}",
+        roots.len(),
+        wire::PROTOCOL
+    ));
     tauri::async_runtime::spawn(async move {
         let first = ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
             .create(&name);
-        let mut next = match first {
+        let mut listening = match first {
             Ok(p) => p,
             Err(e) => {
                 log::error!("MCP pipe: {e}");
@@ -262,187 +461,16 @@ pub fn start(app: tauri::AppHandle) {
         };
         bridge_log::editor("bridge listening");
         loop {
-            // A fresh instance is always listening while the previous client is served.
-            let mut pipe = next;
-            if let Err(e) = pipe.connect().await {
-                bridge_log::editor(&format!("bridge STOPPED: pipe connect failed: {e}"));
-                break;
+            if let Err(e) = listening.connect().await {
+                bridge_log::editor(&format!("pipe connect failed, listening again: {e}"));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                listening = fresh_instance(&name).await;
+                continue;
             }
-            next = match ServerOptions::new().reject_remote_clients(true).create(&name) {
-                Ok(p) => p,
-                Err(e) => {
-                    log::error!("MCP pipe: {e}");
-                    bridge_log::editor(&format!("bridge STOPPED: cannot open the next pipe instance: {e}"));
-                    break;
-                }
-            };
-            let received = timeout(Duration::from_secs(4), async {
-                wire::authenticate(&mut pipe, &key, true).await?;
-                let data = wire::read_frame(&mut pipe, wire::MAX_COMMAND).await?;
-                Ok::<_, Error>(serde_json::from_slice::<Value>(&data)?)
-            })
-            .await;
-            match &received {
-                Err(_) => bridge_log::editor("client rejected: no valid request within 4 s (authentication or read)"),
-                Ok(Err(e)) => bridge_log::editor(&format!("client rejected: {e}")),
-                Ok(Ok(_)) => {}
-            }
-            if let Ok(Ok(cmd)) = received {
-                let call = cmd["call"].as_str().unwrap_or("-").to_string();
-                let op_name = cmd["op"].as_str().unwrap_or("?").to_string();
-                let began = std::time::Instant::now();
-                bridge_log::editor(&format!("{call} {op_name} received"));
-                let dispatch = async {
-                    let op = cmd["op"].as_str().unwrap_or("").to_string();
-                    if !wire::OPS.contains(&op.as_str()) {
-                        return Err(Error::other("Unknown operation"));
-                    }
-                    let mut args: Map<String, Value> = cmd.as_object().cloned().unwrap_or_default();
-                    args.remove("op");
-                    args.remove("call");
-
-                    if op == "list_folders" {
-                        return list_folders(&roots, &args);
-                    }
-
-                    let mut sources: Vec<PathBuf> = Vec::new();
-                    if let Some(v) = args.get("path").and_then(Value::as_str) {
-                        let file = guard::file(&roots, v)?;
-                        args.insert("path".into(), json!(guard::display(&file)?));
-                        sources.push(file);
-                    }
-                    if let Some(list) = args.get("paths") {
-                        let list = list
-                            .as_array()
-                            .ok_or_else(|| Error::other("paths must be a list"))?;
-                        if list.len() > 500 {
-                            return Err(Error::other("Too many photos in one request (max 500)"));
-                        }
-                        let mut resolved = Vec::new();
-                        for item in list {
-                            let item = item
-                                .as_str()
-                                .ok_or_else(|| Error::other("paths must be strings"))?;
-                            let file = guard::file(&roots, item)?;
-                            resolved.push(json!(guard::display(&file)?));
-                            sources.push(file);
-                        }
-                        args.insert("paths".into(), Value::Array(resolved));
-                    }
-                    if let Some(v) = args.get("folder").and_then(Value::as_str) {
-                        let dir = guard::folder(&roots, v)?;
-                        args.insert("folder".into(), json!(guard::display(&dir)?));
-                    }
-                    let mut export_dir: Option<PathBuf> = None;
-                    if op == "export" {
-                        let sub = args.get("subfolder").and_then(Value::as_str).unwrap_or("exports");
-                        let dir = guard::output(&roots, sub, &sources)?;
-                        args.insert("output".into(), json!(guard::display(&dir)?));
-                        export_dir = Some(dir);
-                    }
-                    let before = export_dir.as_deref().map(snapshot);
-                    let shown_roots: Vec<String> = roots
-                        .iter()
-                        .map(|r| guard::display(r).unwrap_or_default())
-                        .collect();
-                    args.insert("root".into(), json!(shown_roots[0]));
-                    args.insert("roots".into(), json!(shown_roots));
-
-                    // The editor may still be starting (an agent can be the one that opened it).
-                    let waited = std::time::Instant::now();
-                    if !UI_READY.load(std::sync::atomic::Ordering::SeqCst) {
-                        bridge_log::editor(&format!("{call} {op} waiting for the editor window to register"));
-                    }
-                    while !UI_READY.load(std::sync::atomic::Ordering::SeqCst) {
-                        if waited.elapsed() > Duration::from_secs(90) {
-                            return Err(Error::other("RapidRAW is still starting; retry in a moment"));
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let (tx, rx) = oneshot::channel();
-                    *PENDING.lock().unwrap() = Some((id.clone(), tx));
-                    app.emit_to(
-                        "main",
-                        "rapidraw-mcp-request",
-                        json!({"id": id, "op": op, "call": call, "args": args}),
-                    )
-                    .map_err(Error::other)?;
-                    let mut reply = timeout(Duration::from_secs(wire::op_timeout(&op)), rx)
-                        .await
-                        .map_err(|_| {
-                            bridge_log::editor(&format!(
-                                "{call} {op} TIMEOUT after {} s: the editor window never answered; its work may still be running",
-                                wire::op_timeout(&op)
-                            ));
-                            Error::other("Editor timeout; inspect state before retry")
-                        })?
-                        .map_err(Error::other)?;
-
-                    // The editor reports intent; the disk decides what actually happened.
-                    if reply.get("error").is_none() {
-                        if op == "trash" {
-                            let files: Vec<Value> = sources
-                                .iter()
-                                .map(|f| {
-                                    json!({"path": guard::shown(&roots, f), "trashed": !f.exists()})
-                                })
-                                .collect();
-                            reply["files"] = Value::Array(files);
-                        }
-                        if let (Some(dir), Some(before)) = (export_dir.as_deref(), before) {
-                            let after = snapshot(dir);
-                            let written: Vec<Value> = after
-                                .iter()
-                                .filter(|(n, v)| before.get(*n) != Some(v))
-                                .map(|(n, (len, _))| {
-                                    json!({"file": format!("{}/{}", guard::shown(&roots, dir), n.to_string_lossy()), "bytes": len})
-                                })
-                                .collect();
-                            reply["written"] = Value::Array(written);
-                        }
-                    }
-                    Ok::<Value, Error>(reply)
-                };
-                let result: Result<Value> = dispatch.await;
-                PENDING.lock().unwrap().take();
-                let summary = match &result {
-                    Ok(v) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or("")),
-                    Ok(_) => "ok".to_string(),
-                    Err(e) => format!("bridge error: {e}"),
-                };
-                bridge_log::editor(&format!(
-                    "{call} {op_name} replied in {} ms: {summary}",
-                    began.elapsed().as_millis()
-                ));
-                let value = result.unwrap_or_else(|e| json!({"error": e.to_string()}));
-                let bytes = serde_json::to_vec(&value).unwrap_or_default();
-                let payload: &[u8] = if bytes.len() > wire::MAX_REPLY {
-                    bridge_log::editor(&format!("{call} {op_name} reply of {} bytes exceeds the bridge limit", bytes.len()));
-                    br#"{"error":"Reply too large for the bridge; request a smaller result"}"#
-                } else {
-                    &bytes
-                };
-                match timeout(
-                    Duration::from_secs(5),
-                    wire::write_frame(&mut pipe, payload, wire::MAX_REPLY),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: {e}")),
-                    Err(_) => bridge_log::editor(&format!("{call} {op_name} reply NOT delivered: client did not read it in 5 s")),
-                }
-            }
-            // Drain the response before disconnecting (DisconnectNamedPipe discards unread bytes).
-            let mut ack = [0; 1];
-            let _ = timeout(
-                Duration::from_secs(1),
-                tokio::io::AsyncReadExt::read_exact(&mut pipe, &mut ack),
-            )
-            .await;
-            let _ = pipe.disconnect();
+            // A fresh instance is listening before this agent is served, and every agent has its own task.
+            let client = listening;
+            listening = fresh_instance(&name).await;
+            tauri::async_runtime::spawn(serve(client, key, roots.clone(), core.clone()));
         }
     });
 }

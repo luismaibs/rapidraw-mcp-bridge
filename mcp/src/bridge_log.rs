@@ -44,6 +44,10 @@ fn stamp() -> String {
 }
 
 fn write(who: &str, text: &str) {
+    // Unit tests must not write into the user's real log.
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = file() else {
         return;
     };

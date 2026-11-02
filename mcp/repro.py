@@ -5,6 +5,8 @@
     python repro.py abandon     # does the editor stay busy after the agent that asked disappears?
     python repro.py minimized   # do calls slow down or stall while the window is minimized?
     python repro.py verify      # does `saved` mean the sidecar on disk holds the edit?
+    python repro.py queue       # do two long jobs asked at once run one after the other?
+    python repro.py reload      # does a caller hear about a window reload (F5) instead of timing out?
     python repro.py all
 
 Needs the MCP-enabled RapidRAW open. Everything happens in a throwaway folder `_repro-<id>` inside the
@@ -210,12 +212,15 @@ def scenario_busy(ws):
     time.sleep(2)
     ok, body, took = quick.call("status")
     print(f"  status during export: ok={ok}, answered after {took:.1f}s")
+    shows = isinstance(body, dict) and (body.get("bridge") or {}).get("running")
     t.join()
-    ok, body, took_export = result["export"]
-    print(f"  export: ok={ok}, took {took_export:.1f}s")
+    ok_export, body_export, took_export = result["export"]
+    print(f"  export: ok={ok_export}, took {took_export:.1f}s")
     long_run.close()
     quick.close()
-    return {"status_wait_s": round(took, 1), "export_s": round(took_export, 1)}
+    verdict = "FIXED" if took < 2 and took < took_export - 2 else "STILL BLOCKED"
+    print(f"  -> {verdict} (status {'shows' if shows else 'does not show'} what the editor is running)")
+    return {"status_wait_s": round(took, 1), "export_s": round(took_export, 1), "verdict": verdict, "status_shows_running_job": bool(shows)}
 
 
 def scenario_abandon(ws):
@@ -231,8 +236,82 @@ def scenario_abandon(ws):
     gone.kill()
     ok, body, took = next_agent.call("status")
     print(f"  status after the asker vanished: ok={ok}, answered after {took:.1f}s")
+    # A queued call must wait for the abandoned export (never run on top of it) and then work.
+    began = time.time()
+    ok2, body2, took2 = next_agent.call("get_photo", path=ws.pngs[0])
+    print(f"  next queued call: ok={ok2}, waited {time.time() - began:.1f}s for the abandoned export to finish")
     next_agent.close()
-    return {"status_after_abandon_s": round(took, 1)}
+    verdict = "FIXED" if took < 2 and ok2 else "STILL BLOCKED"
+    print(f"  -> {verdict}")
+    return {"status_after_abandon_s": round(took, 1), "next_call_ok": ok2, "verdict": verdict}
+
+
+def scenario_queue(ws):
+    """Two agents ask for long jobs at once; the editor must run them one after the other."""
+    print("== queue: two exports asked at the same moment")
+    if not ws.raws:
+        print("  no RAW copies found in raw-copias; skipped")
+        return {}
+    a, b = Session(), Session()
+    assert a.call("open_folder", folder=ws.name)[0]
+    results = {}
+
+    def go(name, session):
+        results[name] = session.call("export_photos", paths=ws.raws[:2], subfolder=f"{ws.name}-out-{name}", format="jpeg", quality=70)
+
+    threads = [threading.Thread(target=go, args=("a", a)), threading.Thread(target=go, args=("b", b))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    time.sleep(1)
+    marks = [("start" if "window start" in line else "done") for line in ws.new_log_lines(r"export window (start|done)")]
+    print(f"  exports: a ok={results['a'][0]} {results['a'][2]:.1f}s, b ok={results['b'][0]} {results['b'][2]:.1f}s")
+    print(f"  editor saw: {marks}")
+    overlap = "start" in marks and any(marks[i] == "start" and marks[i + 1] == "start" for i in range(len(marks) - 1))
+    verdict = "NO OVERLAP" if marks and not overlap and all(r[0] for r in results.values()) else "CHECK"
+    print(f"  -> {verdict}")
+    a.close()
+    b.close()
+    return {"verdict": verdict, "sequence": marks}
+
+
+def scenario_reload(ws):
+    """The window is reloaded (F5) in the middle of a long job: the caller must hear about it, not time out."""
+    print("== reload: press F5 while an export runs")
+    if not ws.raws:
+        print("  no RAW copies found in raw-copias; skipped")
+        return {}
+    hwnd = find_window()
+    if not hwnd:
+        print("  could not find the RapidRAW window; skipped")
+        return {}
+    user32 = ctypes.windll.user32
+    s = Session()
+    assert s.call("open_folder", folder=ws.name)[0]
+    outcome = {}
+    threading.Thread(target=lambda: outcome.update(r=s.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out-r", format="jpeg"))).start()
+    time.sleep(2)
+    user32.ShowWindow(hwnd, 9)
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.5)
+    user32.keybd_event(0x74, 0, 0, 0)  # F5 down
+    user32.keybd_event(0x74, 0, 2, 0)  # F5 up
+    waited = time.time()
+    while "r" not in outcome and time.time() - waited < 60:
+        time.sleep(0.5)
+    if "r" not in outcome:
+        print("  the export call did not return within 60 s after the reload")
+        return {"verdict": "HUNG"}
+    ok, body, took = outcome["r"]
+    text = body if isinstance(body, str) else json.dumps(body)[:200]
+    print(f"  export returned after {took:.1f}s: ok={ok} {text[:160]}")
+    verdict = "TOLD" if (not ok and "ui_reloaded" in text) or took < 15 else "CHECK"
+    time.sleep(8)  # let the new page register
+    ok2, body2, _ = s.call("status")
+    print(f"  status after the reload: ok={ok2}")
+    s.close()
+    return {"verdict": verdict, "status_after_reload_ok": ok2}
 
 
 def find_window():
@@ -364,7 +443,7 @@ def scenario_verify(ws):
 
 
 SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized,
-             "verify": scenario_verify}
+             "verify": scenario_verify, "queue": scenario_queue, "reload": scenario_reload}
 
 
 def main():
@@ -373,7 +452,7 @@ def main():
     if any(n not in SCENARIOS for n in names):
         print(__doc__)
         sys.exit(2)
-    ws = Workspace(raws=3 if any(n in ("busy", "abandon") for n in names) else 0)
+    ws = Workspace(raws=3 if any(n in ("busy", "abandon", "queue", "reload") for n in names) else 0)
     results = {}
     try:
         probe = Session()

@@ -1802,7 +1802,8 @@ export function useMcpBridge(handlers: McpHandlers) {
       note(`${call} ${payload.op} window done in ${Math.round(performance.now() - began)} ms${(result as any)?.error ? `: ${(result as any).error}` : ''}`);
       await invoke('mcp_reply', { id: payload.id, result });
     });
-    void listener.then(() => invoke('mcp_ready').catch(() => {}));
+    // A new session id on every page load tells the bridge that anything it asked before is gone.
+    void listener.then(() => invoke('mcp_ready', { session: uuidv4() }).catch(() => {}));
     return () => {
       disposed = true;
       void listener.then((off) => off());
