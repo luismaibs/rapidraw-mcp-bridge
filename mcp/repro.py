@@ -7,6 +7,7 @@
     python repro.py verify      # does `saved` mean the sidecar on disk holds the edit?
     python repro.py queue       # do two long jobs asked at once run one after the other?
     python repro.py reload      # does a caller hear about a window reload (F5) instead of timing out?
+    python repro.py jobs        # do long calls become followable, cancellable jobs? (editor started with RAPIDRAW_MCP_DETACH_S=2)
     python repro.py all
 
 Needs the MCP-enabled RapidRAW open. Everything happens in a throwaway folder `_repro-<id>` inside the
@@ -276,6 +277,62 @@ def scenario_queue(ws):
     return {"verdict": verdict, "sequence": marks}
 
 
+def wait_job(session, job, seconds=90):
+    """Poll job_status until the job leaves queued/running. Returns (view, list of progress snapshots)."""
+    seen = []
+    end = time.time() + seconds
+    view = {}
+    while time.time() < end:
+        ok, view, _ = session.call("job_status", job=job)
+        if isinstance(view, dict) and view.get("progress"):
+            seen.append(view["progress"])
+        if not ok or (isinstance(view, dict) and view.get("state") not in ("queued", "running", "cancelling")):
+            break
+        time.sleep(0.5)
+    return view, seen
+
+
+def scenario_jobs(ws):
+    """Long work hands back a job id and keeps going. Start the editor with RAPIDRAW_MCP_DETACH_S=2 for this."""
+    print("== jobs: an export that outlasts the wait becomes a job that can be followed, cancelled and recovered")
+    if not ws.raws:
+        print("  no RAW copies found in raw-copias; skipped")
+        return {}
+    s = Session()
+    assert s.call("open_folder", folder=ws.name)[0]
+    checks = []
+
+    def check(name, passed, detail=""):
+        checks.append((name, passed))
+        print(f"  [{'ok' if passed else 'FAIL'}] {name} {detail}")
+
+    ok, env, took = s.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out-j1", format="jpeg", quality=80)
+    if not (ok and isinstance(env, dict) and env.get("job")):
+        print(f"  the export finished in {took:.1f}s without handing back a job id; start the editor with RAPIDRAW_MCP_DETACH_S=2")
+        s.close()
+        return {"verdict": "NOT TESTED"}
+    check("a long call returns a job id instead of waiting", env.get("state") in ("running", "queued"), f"state={env.get('state')} after {took:.1f}s")
+    view, seen = wait_job(s, env["job"])
+    check("the job finishes and job_status carries the result", view.get("state") == "done" and view.get("exported") == len(ws.raws), f"state={view.get('state')} exported={view.get('exported')}")
+    check("the result was checked on disk (written files listed)", bool(view.get("written")), f"{len(view.get('written') or [])} files")
+    check("progress was visible while it ran", len(seen) > 0, f"{seen[:2]}")
+
+    ok, env2, _ = s.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out-j2", format="jpeg", quality=80)
+    ok_c, cancelled, _ = s.call("cancel_job", job=env2["job"])
+    check("cancel_job is accepted", ok_c and cancelled.get("state") in ("cancelling", "cancelled", "done"), f"state={cancelled.get('state')}")
+    view2, _ = wait_job(s, env2["job"])
+    check("a cancelled job ends cancelled (or had already finished)", view2.get("state") in ("cancelled", "done"), f"state={view2.get('state')}")
+
+    ok, env3, _ = s.call("export_photos", paths=ws.raws, subfolder=f"{ws.name}-out-j3", format="jpeg", quality=80)
+    s.kill()
+    other = Session()
+    view3, _ = wait_job(other, env3["job"])
+    check("a job outlives the agent that asked for it", view3.get("state") == "done", f"state={view3.get('state')}")
+    other.close()
+    failed = [n for n, passed in checks if not passed]
+    return {"verdict": "OK" if not failed else "FAILED", "failed": failed}
+
+
 def scenario_reload(ws):
     """The window is reloaded (F5) in the middle of a long job: the caller must hear about it, not time out."""
     print("== reload: press F5 while an export runs")
@@ -443,7 +500,8 @@ def scenario_verify(ws):
 
 
 SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized,
-             "verify": scenario_verify, "queue": scenario_queue, "reload": scenario_reload}
+             "verify": scenario_verify, "queue": scenario_queue, "reload": scenario_reload,
+             "jobs": scenario_jobs}
 
 
 def main():
@@ -452,7 +510,7 @@ def main():
     if any(n not in SCENARIOS for n in names):
         print(__doc__)
         sys.exit(2)
-    ws = Workspace(raws=3 if any(n in ("busy", "abandon", "queue", "reload") for n in names) else 0)
+    ws = Workspace(raws=3 if any(n in ("busy", "abandon", "queue", "reload", "jobs") for n in names) else 0)
     results = {}
     try:
         probe = Session()

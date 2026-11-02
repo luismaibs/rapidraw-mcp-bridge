@@ -246,3 +246,20 @@ La guía operativa vigente está en `mcp/README.md`. Cambios respecto a la secci
 - Análisis en texto para modelos sin visión (`analyze_photo` y bloque `analysis` en cada preview).
 - Esquemas de herramientas normalizados (sin tipos nulos ni propiedades booleanas): OpenCode los rechazaba.
 - Probado: RAW (ARW, CR2, DNG), 4 clientes en paralelo sin respuestas cruzadas, protección de rutas, suite completa en vivo. Registrado y conectado en Claude Code y OpenCode; Codex configurado (config válida); DeepSeek Harness configurado (entrada válida en su perfil; no probado dentro de la app).
+
+## 18. Estabilización (2 de noviembre de 2026)
+
+Se investigaron otros conectores (1tuz/rapidraw-mcp sobre la API HTTP propuesta en el PR #1811 de RapidRAW, el fork de sheldonxxxx, darktable, Lightroom Classic, RawTherapee) y se decidió conservar este y estabilizarlo con las ideas que mejor resolvían los mismos problemas. Cambios, con el síntoma que atacan:
+
+- **Registro compartido** (`%APPDATA%\RapidRAW-MCP\bridge.log`): servidor, puente y ventana escriben con el mismo identificador de llamada. Antes un fallo no dejaba rastro. `app.log` conserva la ejecución anterior.
+- **`saved` verificado**: el guardado se escribe y se relee (máscaras por id y valores pedidos); `save_problem` da la causa. Antes se confiaba en un temporizador y esperas fijas, y `persist` devolvía `true` sin comprobar.
+- **`open_photo` espera al sidecar** (el editor podía mostrar ajustes de caché anteriores). `paste_adjustments` y `reset_adjustments` se confirman por foto (`reset` respondía antes de escribir).
+- **Errores de IA reales** en vez de «no se produjo máscara»; `select_dress` deja de probar otros prompts ante un fallo real. `set_adjustments` recorta al rango del editor e informa `clamped`.
+- **Puente concurrente** (`mcp/src/bridge_core.rs`, 16 pruebas contra un editor falso): `status`, `list_folders`, `cancel_export`, `job_status` y `cancel_job` responden al instante; el resto se ejecuta de a uno y en orden. Un trabajo que el agente abandonó nunca se pisa con el siguiente; uno cuyo agente se fue antes de su turno se descarta. Medido: un `status` durante una exportación pasó de 6,6 s a 0,0 s.
+- **Trabajos largos**: una llamada que pasa de ~45 s devuelve un identificador; `job_status` da progreso, resultados parciales y resultado final; `cancel_job` cancela. Sobreviven a la desconexión del agente. Un trabajo solo se marca atrasado tras un silencio largo, no por duración.
+- **Ventana recargada** (F5): quien esperaba recibe `[ui_reloaded]` en vez de agotar el tiempo. **Versión de protocolo** en cada petición (`[version_mismatch]`).
+- **`--doctor`**: diagnostica configuración, instalación, procesos, puente y registro, y dice qué hacer.
+
+Descartado tras medirlo: la ventana minimizada no frena el puente; la caché de `open_photo` no se reprodujo con fotos pequeñas (el arreglo se mantiene como protección).
+
+Pendiente o sin verificar: fotos RAW grandes en `open_photo`, lotes de `select_dress` de decenas de fotos de extremo a extremo, y ediciones manuales concurrentes con el agente.

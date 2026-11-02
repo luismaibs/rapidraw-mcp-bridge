@@ -226,6 +226,19 @@ pub fn mcp_ready(window: tauri::Window, session: String) {
     let _ = (window, session);
 }
 
+/// How far the request `id` has got, with the results so far. Counts as a sign of life for the watchdog.
+#[tauri::command]
+pub fn mcp_progress(window: tauri::Window, id: String, progress: Value, partial: Option<Value>) {
+    #[cfg(windows)]
+    if window.label() == "main"
+        && let Some(core) = CORE.get()
+    {
+        core.progress(&id, progress, partial);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, id, progress, partial);
+}
+
 #[tauri::command]
 pub fn mcp_reply(window: tauri::Window, id: String, result: Value) {
     #[cfg(windows)]
@@ -313,30 +326,35 @@ async fn dispatch(
     args.insert("root".into(), json!(shown_roots[0]));
     args.insert("roots".into(), json!(shown_roots));
 
-    let mut reply = core.run(&op, call, args).await?;
-
-    // The editor reports intent; the disk decides what actually happened.
-    if reply.get("error").is_none() {
-        if op == "trash" {
-            let files: Vec<Value> = sources
-                .iter()
-                .map(|f| json!({"path": guard::shown(roots, f), "trashed": !f.exists()}))
-                .collect();
-            reply["files"] = Value::Array(files);
-        }
-        if let (Some(dir), Some(before)) = (export_dir.as_deref(), before) {
-            let after = snapshot(dir);
-            let written: Vec<Value> = after
-                .iter()
-                .filter(|(n, v)| before.get(*n) != Some(v))
-                .map(|(n, (len, _))| {
-                    json!({"file": format!("{}/{}", guard::shown(roots, dir), n.to_string_lossy()), "bytes": len})
-                })
-                .collect();
-            reply["written"] = Value::Array(written);
-        }
-    }
-    Ok(reply)
+    // The editor reports intent; the disk decides what actually happened. The check runs when the job
+    // finishes, so it is part of the stored result even if the caller stopped waiting long ago.
+    let finalize: Option<bridge_core::Finalize> = if op == "trash" || export_dir.is_some() {
+        let roots = roots.to_vec();
+        let trashing = op == "trash";
+        Some(Box::new(move |reply: &mut Value| {
+            if trashing {
+                let files: Vec<Value> = sources
+                    .iter()
+                    .map(|f| json!({"path": guard::shown(&roots, f), "trashed": !f.exists()}))
+                    .collect();
+                reply["files"] = Value::Array(files);
+            }
+            if let (Some(dir), Some(before)) = (export_dir.as_deref(), before) {
+                let after = snapshot(dir);
+                let written: Vec<Value> = after
+                    .iter()
+                    .filter(|(n, v)| before.get(*n) != Some(v))
+                    .map(|(n, (len, _))| {
+                        json!({"file": format!("{}/{}", guard::shown(&roots, dir), n.to_string_lossy()), "bytes": len})
+                    })
+                    .collect();
+                reply["written"] = Value::Array(written);
+            }
+        }))
+    } else {
+        None
+    };
+    core.run(&op, call, args, finalize).await
 }
 
 /// One connected agent: authenticate, read its request, answer it. Runs on its own task, so a slow

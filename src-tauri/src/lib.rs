@@ -1817,6 +1817,11 @@ fn setup_logging(app_handle: &tauri::AppHandle) {
 
     let log_file_path = log_dir.join("app.log");
 
+    // Keep the previous run's log: after a crash it is the only record of what happened.
+    if fs::metadata(&log_file_path).is_ok_and(|m| m.len() > 0) {
+        let _ = fs::rename(&log_file_path, log_dir.join("app.previous.log"));
+    }
+
     let log_file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -2548,6 +2553,7 @@ pub fn run() {
             mcp_bridge::mcp_reply,
             mcp_bridge::mcp_ready,
             mcp_bridge::mcp_log,
+            mcp_bridge::mcp_progress,
             generate_preset_preview,
             generate_uncropped_preview,
             get_log_file_path,

@@ -72,8 +72,9 @@ when the model accepts image input; `analyze_photo` numbers work either way.
 
 Every call is a line in `%APPDATA%\RapidRAW-MCP\bridge.log` (UTC; 2 MB, one older generation) written by the
 server (`srv <pid>`), the bridge and the editor window (`app`), all with the same 8-character call id.
-Look for `TIMEOUT`, `NOT delivered`, `OUT OF SYNC`, `STOPPED`, `rejected`. `python repro.py <busy|abandon|reopen|minimized|verify>`
-provokes the usual suspects on disposable copies.
+Look for `TIMEOUT`, `NOT delivered`, `OUT OF SYNC`, `STOPPED`, `rejected`. `rapidraw-mcp.exe --doctor` reads this
+log, checks the configuration, the install and the bridge, and prints the fix for each problem.
+RapidRAW's own `app.log` keeps the previous run as `app.previous.log`.
 
 ## For agents that cannot see images
 
@@ -115,15 +116,37 @@ Rules for agents:
 - Photos without a bride (groom with friends, details of hands) come back `ok: false`. Leave them alone.
 - If a bridesmaid or the groom is still inside, rerun just that photo with `exclude: [{x1,y1,x2,y2}]`, or
   `region` to keep only the bride's side. `chroma_scale` above 1 keeps more colour variation inside the dress.
-- Re-running replaces the mask with the same name (`replace_name`), so there is never a duplicate. Do not
-  rely on `delete_mask` right after `open_photo` of a photo edited earlier in the session: the editor can
-  report a stale mask count. Check `masks_total` in the reply instead.
+- Re-running replaces the mask with the same name (`replace_name`), so there is never a duplicate. The reply's
+  `masks_total` is the count after the change; `open_photo` now waits for the editor to agree with the saved
+  sidecar, so the count it shows is trustworthy.
 - Never delete the owner's own mask before the replacement is checked, and keep a backup of the sidecars
   (`.rrdata`) before bulk edits.
 - Masks use the oriented, **uncropped** image. A cropped photo's preview shows different coordinates.
 - `list_masks` summarises brush strokes (tool, size, point count, bounding box); `detail: "full"` returns every point.
 
-## Tools (36)
+## Long operations are jobs
+
+`export_photos`, `select_dress`, AI masks and anything else that takes time never end in a client timeout.
+If a call is still going after about 45 seconds, the reply is a **job id** (`state: running` or `queued`)
+instead of a result, and the work carries on inside the editor even if the agent stops waiting, disconnects
+or is closed:
+
+- `job_status {job}`: state (`queued`, `running`, `cancelling`, `done`, `failed`, `cancelled`), progress
+  (`done`/`total`/`last`), the results so far for `select_dress`, and the full result once done (for an export,
+  the files that really landed on disk). Answers at once, even while the editor is busy.
+- `cancel_job {job}`: removes a queued job, or asks a running one to stop at its next step (one photo, one
+  segmentation). What was already done is kept and shown by `job_status`.
+- Never repeat the call that returned a job id: it would queue the same work twice.
+- `status` also shows what the editor is running and how many jobs wait. Jobs run one at a time, in order.
+- A job counts as *overdue* only after a long silence (no progress, no answer). It keeps its place until the
+  window answers or reloads, so nothing ever runs on top of it; `job_status` then says `quiet_for_s`.
+- Finished jobs are kept for an hour (the last 12). `RAPIDRAW_MCP_DETACH_S` shortens the 45 s hand-off, for tests.
+
+Errors carry a code in brackets that says what to fix: `[editor_not_open]`, `[editor_not_installed]`,
+`[stock_rapidraw_open]`, `[bridge_not_started]`, `[ui_not_ready]`, `[ui_not_responding]`, `[ui_reloaded]`,
+`[version_mismatch]`, `[unknown_job]`, `[bridge_connection]`, `[server_timeout]`.
+
+## Tools (38)
 
 Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
 `get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
@@ -135,19 +158,27 @@ Masks: `list_masks`, `add_mask` (linear, radial, brush, all, ai-subject, ai-fore
 ai-face, ai-dress), `select_dress` (the dress in many photos at once), `update_mask`, `delete_mask`,
 `mask_overlay`.
 Output: `export_photos`, `cancel_export`.
+Jobs: `job_status`, `cancel_job`.
 
 ## Checks
 
 ```powershell
-python smoke.py            # handshake, 36 tools, disconnected error path
+.\target\debug\rapidraw-mcp.exe --doctor   # what is wrong and what to do (never starts or changes anything)
+cargo test                 # scheduling of the bridge (queue, jobs, cancel, reload) against a fake editor
+python smoke.py            # handshake, 38 tools, disconnected error path
 python smoke.py --live     # full integrated suite against the running editor
 python stress.py raw-copias  # 4 parallel clients, no crossed responses
+python repro.py verify     # saved is real; ranges; paste/reset confirmed (also: busy abandon queue reload jobs)
 python client.py <tool> '<json>'   # one-off call; SAVE_IMAGE=out.jpg keeps the returned image
 ```
 
+`repro.py` works only on a throwaway folder it creates inside the first allowed folder (and deletes). For its
+`jobs` scenario start the editor with `RAPIDRAW_MCP_DETACH_S=2`.
+
 ## Known limits
 
-- Windows only (named pipe). One editor request at a time; the server queues, the editor serializes.
+- Windows only (named pipe). The editor runs one job at a time, in order; reads (`status`, `list_folders`,
+  `job_status`, `cancel_job`, `cancel_export`) are answered immediately.
 - Text-prompt AI masks run on the CPU when the GPU provider fails (about 2 minutes for 24 MP).
 - `ai-face` sometimes misses a face (seen on a veiled bride); add a brush component to cover it.
   `ai-foreground` can return no mask; the tool warns and `mask_overlay` shows it. A text prompt works as a fallback.

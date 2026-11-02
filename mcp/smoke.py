@@ -114,7 +114,8 @@ try:
                 "paste_adjustments", "set_view", "get_adjustments", "describe_adjustments", "set_adjustments",
                 "reset_adjustments", "undo", "redo", "preview_photo", "analyze_photo", "transform_photo",
                 "auto_adjust", "set_tags", "list_presets", "apply_preset", "list_masks", "add_mask",
-                "update_mask", "delete_mask", "mask_overlay", "export_photos", "cancel_export", "select_dress"}
+                "update_mask", "delete_mask", "mask_overlay", "export_photos", "cancel_export", "select_dress",
+                "job_status", "cancel_job"}
     assert names == expected, names ^ expected
     print("MCP handshake and", len(names), "tools OK")
 

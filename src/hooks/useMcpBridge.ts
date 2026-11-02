@@ -37,6 +37,13 @@ export interface McpHandlers {
 type Args = Record<string, any>;
 type Request = { id: string; op: string; call?: string; args: Args };
 
+// What a running request can do beyond returning: say how far it got (with the results so far) and
+// notice that the agent asked it to stop.
+type JobCtx = {
+  report: (progress: Record<string, unknown>, partial?: unknown) => void;
+  stopped: () => boolean;
+};
+
 // Written to %APPDATA%\RapidRAW-MCP\bridge.log next to the server's own lines.
 const note = (text: string) => {
   void invoke('mcp_log', { text }).catch(() => {});
@@ -924,7 +931,11 @@ export function useMcpBridge(handlers: McpHandlers) {
       return { found: true, prompt: used, ...report };
     };
 
-    const handle = async (op: string, args: Args): Promise<unknown> => {
+    // Requests the bridge asked to stop, and what each running request is (an export is stopped by the app).
+    const stopRequests = new Set<string>();
+    const running = new Map<string, string>();
+
+    const handle = async (op: string, args: Args, job?: JobCtx): Promise<unknown> => {
       const root: string = args.root;
       ROOTS = Array.isArray(args.roots) ? args.roots : [args.root];
       const h = handlersRef.current;
@@ -936,7 +947,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           const lib = library();
           const visible = visibleList();
           return {
-            bridge_version: 2,
+            bridge_version: 3,
             view: useUIStore.getState().activeView,
             folder: lib.currentFolderPath ? relPath(root, lib.currentFolderPath) : null,
             photos_total: lib.imageList.length,
@@ -1358,7 +1369,10 @@ export function useMcpBridge(handlers: McpHandlers) {
           setMasks((masks) => [...masks.filter((m) => !replaced.has(m.id)), container]);
           await settle();
           for (const sm of subMasks) aiFailures.delete(sm.id);
-          for (const generate of generators) await generate();
+          for (const [step, generate] of generators.entries()) {
+            job?.report({ done: step, total: generators.length, last: 'segmenting' });
+            await generate();
+          }
           const result = findMask(container.id);
           const aiIds = new Set(specs.map((spec, i) => (String(spec.type).startsWith('ai-') ? subMasks[i].id : null)).filter(Boolean));
           const missing = result.subMasks.filter((sm: SubMask) => aiIds.has(sm.id) && !sm.parameters?.maskDataBase64);
@@ -1460,13 +1474,20 @@ export function useMcpBridge(handlers: McpHandlers) {
           const wantSheet = args.preview === true && paths.length <= 24;
           const results: Args[] = [];
           const sheet: Array<{ label: string; canvas: HTMLCanvasElement }> = [];
+          // The steps inside report nothing themselves: this loop owns the progress (photos done of total).
+          const inner: JobCtx | undefined = job && { ...job, report: () => {} };
+          let stopped = false;
           for (const p of paths) {
+            if (job?.stopped()) {
+              stopped = true;
+              break;
+            }
             const label = relPath(root, p);
             try {
-              await handle('open_photo', { path: p, root, roots: args.roots });
+              await handle('open_photo', { path: p, root, roots: args.roots }, inner);
               const made: any = await handle('add_mask', {
                 path: p, root, roots: args.roots, name, replace_name: name, adjustments, sub_masks: [{ type: 'ai-dress', params }],
-              });
+              }, inner);
               const dress = made.dress ?? {};
               const ok = dress.found !== false && made.check?.empty !== true;
               results.push({
@@ -1485,6 +1506,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             } catch (e) {
               results.push({ path: label, ok: false, error: e instanceof Error ? e.message : String(e) });
             }
+            job?.report({ done: results.length, total: paths.length, last: label }, results);
           }
           let jpeg: string | undefined;
           if (sheet.length) {
@@ -1511,6 +1533,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             photos: paths.length,
             done: results.filter((r) => r.ok).length,
             failed: results.filter((r) => !r.ok).length,
+            ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
             results,
             ...(jpeg ? { jpeg } : {}),
           };
@@ -1750,10 +1773,17 @@ export function useMcpBridge(handlers: McpHandlers) {
           const outcome = new Promise<Outcome>((resolve) => {
             finish = resolve;
           });
+          let lastSignal = Date.now();
+          let exportedSoFar = 0;
           const stops = await Promise.all([
             listen('export-complete', () => finish({ kind: 'complete' })),
             listen('export-cancelled', () => finish({ kind: 'cancelled' })),
             listen<string>('export-error', (event) => finish({ kind: 'error', message: String(event.payload) })),
+            listen<{ current: number; total: number; path: string }>('batch-export-progress', (event) => {
+              lastSignal = Date.now();
+              exportedSoFar = event.payload.current;
+              job?.report({ done: event.payload.current, total: event.payload.total, last: relPath(root, event.payload.path) });
+            }),
           ]);
           try {
             await invoke(Invokes.ExportImages, {
@@ -1766,12 +1796,17 @@ export function useMcpBridge(handlers: McpHandlers) {
               currentEditPath: activeIncluded ? active!.path : null,
               currentEditAdjustments: activeIncluded ? editor().adjustments : null,
             });
-            const timeout = new Promise<Outcome>((resolve) =>
-              setTimeout(() => resolve({ kind: 'error', message: 'Export still running; check the output folder later' }), 540000),
-            );
-            const done = await Promise.race([outcome, timeout]);
+            // No fixed limit: an export that keeps reporting progress may take as long as it needs. Only a
+            // long silence counts as a failure.
+            let watchdog: ReturnType<typeof setInterval> | undefined;
+            const silent = new Promise<Outcome>((resolve) => {
+              watchdog = setInterval(() => {
+                if (Date.now() - lastSignal > 540000) resolve({ kind: 'error', message: 'No progress for 9 minutes; check the output folder' });
+              }, 5000);
+            });
+            const done = await Promise.race([outcome, silent]).finally(() => clearInterval(watchdog));
             if (done.kind === 'error') fail(`Export failed: ${done.message}`);
-            if (done.kind === 'cancelled') return { exported: 0, cancelled: true };
+            if (done.kind === 'cancelled') return { exported: exportedSoFar, cancelled: true };
           } finally {
             stops.forEach((stop) => stop());
           }
@@ -1781,6 +1816,14 @@ export function useMcpBridge(handlers: McpHandlers) {
         case 'cancel_export':
           await invoke(Invokes.CancelExport);
           return { cancelled: true };
+
+        // From cancel_job: ask the request that is running to stop at its next step.
+        case 'cancel': {
+          const request = String(args.request ?? '');
+          stopRequests.add(request);
+          if (running.get(request) === 'export') await invoke(Invokes.CancelExport);
+          return { ok: true };
+        }
 
         default:
           return fail(`Unsupported operation: ${op}`);
@@ -1794,10 +1837,20 @@ export function useMcpBridge(handlers: McpHandlers) {
       const active = editor().selectedImage;
       note(`${call} ${payload.op} window start (window ${document.visibilityState}, active ${active ? `${relPath(ROOTS[0] ?? '', active.path)} ready=${active.isReady}` : 'none'})`);
       let result: unknown;
+      running.set(payload.id, payload.op);
+      const job: JobCtx = {
+        stopped: () => stopRequests.has(payload.id),
+        report: (progress, partial) => {
+          void invoke('mcp_progress', { id: payload.id, progress, partial: partial ?? null }).catch(() => {});
+        },
+      };
       try {
-        result = await handle(payload.op, payload.args ?? {});
+        result = await handle(payload.op, payload.args ?? {}, job);
       } catch (e) {
         result = { error: e instanceof Error ? e.message : String(e) };
+      } finally {
+        running.delete(payload.id);
+        stopRequests.delete(payload.id);
       }
       note(`${call} ${payload.op} window done in ${Math.round(performance.now() - began)} ms${(result as any)?.error ? `: ${(result as any).error}` : ''}`);
       await invoke('mcp_reply', { id: payload.id, result });

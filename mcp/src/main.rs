@@ -1,6 +1,7 @@
 mod bridge_log;
 #[cfg(test)]
 mod bridge_core;
+mod doctor;
 mod wire;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -10,11 +11,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::sync::Semaphore;
+use std::time::{Duration, Instant};
 
 /// Tool input schemas are consumed by many clients and model providers. Keep them plain:
 /// every property is an object with an explicit `type`, and optional fields are not `["x","null"]`.
@@ -435,10 +432,16 @@ struct ApplyPreset {
     preset: String,
 }
 
-#[derive(Clone)]
-struct Editor {
-    slot: Arc<Semaphore>,
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct JobRef {
+    /// Job id from a reply that said the work is still running or queued.
+    job: String,
 }
+
+#[derive(Clone)]
+struct Editor;
 
 /// What happened when we tried to bring the editor up for an agent.
 #[cfg(windows)]
@@ -582,34 +585,18 @@ impl Editor {
         cmd["call"] = json!(call);
         let began = Instant::now();
         bridge_log::server(&format!("{call} {op} start"));
-        // The editor does one job at a time and this server queues that work; reads such as status skip the
-        // queue (the editor answers them even while a long job runs).
-        let permit = if wire::is_immediate(op) {
-            None
-        } else {
-            match tokio::time::timeout(Duration::from_secs(30), self.slot.acquire()).await {
-                Ok(Ok(p)) => Some(p),
-                _ => {
-                    bridge_log::server(&format!("{call} {op} refused: busy after 30 s in this server's queue"));
-                    return fail("[busy] Another call from this session is still running; retry after it finishes (status shows what the editor is doing).".into());
-                }
-            }
-        };
-        let queued = began.elapsed().as_millis();
-        // The editor's own limits come first (its turn wait plus the operation), then time to open it if needed.
-        let budget = Duration::from_secs(wire::op_timeout(op) + 120 + 15 + 90);
+        // Queuing is the editor's job: it runs one job at a time, in order, and answers a call that is still
+        // going after ~45 s with the job's id instead of making the agent wait for a client timeout.
+        // This budget only covers a stuck pipe or an editor that never comes up (up to 90 s to start).
+        let budget = Duration::from_secs(300);
         let outcome = tokio::time::timeout(budget, request(&cmd)).await;
-        drop(permit);
         let summary = match &outcome {
             Ok(Ok(v)) if v["error"].is_string() => format!("error: {}", v["error"].as_str().unwrap_or("")),
             Ok(Ok(_)) => "ok".to_string(),
             Ok(Err(e)) => format!("transport error: {e}"),
             Err(_) => format!("server budget of {} s elapsed", budget.as_secs()),
         };
-        bridge_log::server(&format!(
-            "{call} {op} done in {} ms (queued {queued} ms): {summary}",
-            began.elapsed().as_millis()
-        ));
+        bridge_log::server(&format!("{call} {op} done in {} ms: {summary}", began.elapsed().as_millis()));
         match outcome {
             Ok(Ok(v)) if v["error"].is_string() => fail(v["error"].as_str().unwrap().into()),
             Ok(Ok(mut v)) => {
@@ -780,6 +767,14 @@ impl Editor {
     async fn cancel_export(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
         self.run("cancel_export", p).await
     }
+    #[tool(description = "Follow a long operation by its job id: state (queued, running, cancelling, done, failed, cancelled), progress, the results so far while it runs, and the full result once done. Answers at once even while the editor is busy.")]
+    async fn job_status(&self, Parameters(p): Parameters<JobRef>) -> CallToolResult {
+        self.run("job_status", p).await
+    }
+    #[tool(description = "Stop a queued or running operation by its job id. A running one finishes the step it is on (one photo, one segmentation) and keeps what was already done.")]
+    async fn cancel_job(&self, Parameters(p): Parameters<JobRef>) -> CallToolResult {
+        self.run("cancel_job", p).await
+    }
 }
 #[rmcp::tool_handler]
 impl ServerHandler for Editor {
@@ -789,6 +784,10 @@ impl ServerHandler for Editor {
              Workflow: list_folders, open_folder, list_photos, open_photo, preview_photo, set_adjustments or add_mask, \
              preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
              undo if worse, export_photos when done. Never edit without checking the result. \
+             Long operations (export_photos, select_dress, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
+             not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result), \
+             stop it with cancel_job, and never repeat the call, which would queue the same work twice. status shows what the editor is running. \
+             Failures carry a [code] such as [editor_not_open], [ui_not_responding], [ui_reloaded] or [version_mismatch]: it says what to fix. \
              If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
              and the analysis block that every preview carries. \
              Selecting a subject, learned the hard way: (1) Brush strokes placed by eye give scalloped edges and gaps; use them only to cut or touch up. \
@@ -804,12 +803,10 @@ impl ServerHandler for Editor {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Editor {
-        slot: Arc::new(Semaphore::new(1)),
+    // `rapidraw-mcp.exe --doctor` explains what is wrong; it is not an MCP session.
+    if std::env::args().any(|a| a == "--doctor") {
+        std::process::exit(doctor::run().await);
     }
-    .serve(rmcp::transport::stdio())
-    .await?
-    .waiting()
-    .await?;
+    Editor.serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
 }
