@@ -4,6 +4,7 @@
     python repro.py busy        # does a quick call wait behind a long export?
     python repro.py abandon     # does the editor stay busy after the agent that asked disappears?
     python repro.py minimized   # do calls slow down or stall while the window is minimized?
+    python repro.py verify      # does `saved` mean the sidecar on disk holds the edit?
     python repro.py all
 
 Needs the MCP-enabled RapidRAW open. Everything happens in a throwaway folder `_repro-<id>` inside the
@@ -290,7 +291,80 @@ def scenario_minimized(ws):
     return {"shown": shown, "minimized": hidden}
 
 
-SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized}
+def hold_open(file):
+    """Open a file with no sharing, so the editor can neither write nor read it. Returns the handle."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel32.CreateFileW(str(file), 0x80000000, 0, None, 3, 0x80, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        return None
+    return handle
+
+
+def release(handle):
+    ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def scenario_verify(ws):
+    """Phase 1: `saved` must mean the sidecar on disk holds the edit; batch jobs must be confirmed."""
+    print("== verify: saved is real, ranges are kept, paste and reset are confirmed")
+    s = Session()
+    a, b = ws.pngs
+    checks = []
+
+    def check(name, passed, detail=""):
+        checks.append((name, passed))
+        print(f"  [{'ok' if passed else 'FAIL'}] {name} {detail}")
+
+    assert s.call("open_folder", folder=ws.name)[0]
+    ok, opened, _ = s.call("open_photo", path=a)
+    check("open_photo", ok, str(opened)[:80] if not ok else "")
+
+    ok, r, _ = s.call("set_adjustments", path=a, patch={"exposure": 9})
+    check("value outside the range is clamped and reported", ok and r.get("clamped", {}).get("exposure", {}).get("used") == 5, str(r.get("clamped")))
+    check("clamped edit is saved", ok and r.get("saved") is True, str(r.get("save_problem", "")))
+
+    ok, made, _ = s.call("add_mask", path=a, name="v", sub_masks=[{"type": "radial", "params": {
+        "centerX": 0.5, "centerY": 0.5, "radiusX": 0.2, "radiusY": 0.2}}], adjustments={"exposure": 0.2})
+    time.sleep(0.5)
+    check("add_mask is saved and the sidecar has the mask", ok and made.get("saved") is True and sidecar_masks(ws.root / a) == 1,
+          f"disk masks={sidecar_masks(ws.root / a)}")
+
+    handle = hold_open(str(ws.root / a) + ".rrdata")
+    if handle is None:
+        print("  [skip] could not lock the sidecar")
+    else:
+        try:
+            ok, r, _ = s.call("set_adjustments", path=a, patch={"contrast": 10})
+            check("a sidecar that cannot be written is reported, not hidden", ok and r.get("saved") is False and bool(r.get("save_problem")), str(r.get("save_problem", ""))[:90])
+        finally:
+            release(handle)
+        ok, r, _ = s.call("set_adjustments", path=a, patch={"contrast": 11})
+        check("saving works again once the file is free", ok and r.get("saved") is True, str(r.get("save_problem", "")))
+
+    ok, c, _ = s.call("copy_adjustments", path=a)
+    ok, p, _ = s.call("paste_adjustments", paths=[b])
+    check("paste is confirmed from the saved sidecar", ok and p.get("ok") is True, str(p)[:120])
+    ok, z, _ = s.call("reset_adjustments", paths=[b])
+    check("reset is confirmed from the saved sidecar", ok and z.get("ok") is True, str(z)[:120])
+
+    for i in range(4):
+        s.call("open_photo", path=b)
+        ok, r, _ = s.call("open_photo", path=a)
+        if not ok:
+            check(f"reopen round {i}", False, str(r)[:100])
+            break
+        ok, info, _ = s.call("get_photo", path=a)
+        time.sleep(0.5)
+        check(f"reopen round {i}: editor masks match the sidecar", info.get("masks") == sidecar_masks(ws.root / a),
+              f"editor={info.get('masks')} disk={sidecar_masks(ws.root / a)}")
+    s.close()
+    failed = [n for n, passed in checks if not passed]
+    return {"verify_failed": failed, "verify_checks": len(checks)}
+
+
+SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized,
+             "verify": scenario_verify}
 
 
 def main():

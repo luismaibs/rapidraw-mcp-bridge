@@ -63,7 +63,8 @@ fn write(who: &str, text: &str) {
     }
 }
 
-/// An event in the MCP server process (one per agent session).
+/// An event in the MCP server process (one per agent session). Unused by the app, which shares this file.
+#[allow(dead_code)]
 pub fn server(text: &str) {
     write(&format!("srv {}", std::process::id()), text);
 }

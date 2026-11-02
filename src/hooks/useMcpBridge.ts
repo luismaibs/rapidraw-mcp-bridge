@@ -14,6 +14,7 @@ import {
   INITIAL_MASK_ADJUSTMENTS,
   INITIAL_MASK_CONTAINER,
   MaskContainer,
+  PasteMode,
   normalizeLoadedAdjustments,
 } from '../utils/adjustments';
 import { createSubMask } from '../utils/maskUtils';
@@ -21,7 +22,7 @@ import { FACE_PARTS, Mask, SubMask } from '../components/panel/right/Masks';
 import { computeSortedLibrary } from './useSortedLibrary';
 import { debouncedSave, debouncedSetHistory, getOriginalAdjustments, useEditorActions, withRotation } from './useEditorActions';
 import { calculateCenteredCrop } from '../utils/cropUtils';
-import { useAiMasking } from './useAiMasking';
+import { aiFailures, useAiMasking } from './useAiMasking';
 
 export interface McpHandlers {
   handleImageSelect: (path: string, openInEditor?: boolean) => Promise<void> | void;
@@ -83,6 +84,20 @@ const revisionOf = (adjustments: unknown) => {
 };
 
 const isPlainObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+type Saved = { saved: boolean; save_problem?: string };
+
+// Editor slider ranges; set_adjustments keeps values inside them and says when it had to.
+const ADJUSTMENT_RANGES: Record<string, [number, number]> = {
+  exposure: [-5, 5], brightness: [-100, 100], contrast: [-100, 100], highlights: [-100, 100], shadows: [-100, 100],
+  whites: [-100, 100], blacks: [-100, 100], saturation: [-100, 100], vibrance: [-100, 100], clarity: [-100, 100],
+  structure: [-100, 100], dehaze: [-100, 100], temperature: [-100, 100], tint: [-100, 100], hue: [-100, 100],
+  sharpness: [0, 100], lumaNoiseReduction: [0, 100], colorNoiseReduction: [0, 100], grainAmount: [0, 100],
+  vignetteAmount: [-100, 100], rotation: [-45, 45],
+};
+
+const sameIds = (a: Array<{ id?: string }>, b: Array<{ id?: string }>) =>
+  a.length === b.length && a.every((m, i) => m.id === b[i].id);
 
 const deepMerge = (base: any, patch: any): any => {
   if (!isPlainObject(base) || !isPlainObject(patch)) return patch;
@@ -595,20 +610,81 @@ export function useMcpBridge(handlers: McpHandlers) {
       return s!;
     };
 
-    // Autosave runs on a debounce; commit it now and confirm from the persisted sidecar.
-    const persist = async (path: string, expectedPatch?: any) => {
-      debouncedSetHistory.flush();
-      await sleep(120);
-      debouncedSave.flush();
-      await sleep(250);
+    const savedAdjustments = async (path: string): Promise<Adjustments> => {
       const meta: any = await invoke(Invokes.LoadMetadata, { path });
-      if (!meta?.adjustments || meta.adjustments.is_null) return expectedPatch === undefined;
-      const saved = normalizeLoadedAdjustments(meta.adjustments);
+      return meta?.adjustments && !meta.adjustments.is_null
+        ? normalizeLoadedAdjustments(meta.adjustments)
+        : { ...INITIAL_ADJUSTMENTS };
+    };
+
+    const refreshEdited = (path: string, saved: Adjustments) => {
       const edited = revisionOf(saved) !== revisionOf(INITIAL_ADJUSTMENTS);
       library().setLibrary((state) => ({
         imageList: state.imageList.map((img) => (norm(img.path) === norm(path) ? { ...img, is_edited: edited } : img)),
       }));
-      return expectedPatch === undefined || isSubset(expectedPatch, saved);
+    };
+
+    // Write what the editor holds to the sidecar now, wait for that write, and read it back.
+    // `saved` means the sidecar on disk holds this edit, not that an autosave timer is pending.
+    // AI bitmaps are stored apart from the sidecar, so masks are compared by id, not by content.
+    const persist = async (path: string, expectedPatch?: any): Promise<Saved> => {
+      debouncedSetHistory.flush();
+      debouncedSave.cancel();
+      const s = editor().selectedImage;
+      if (!s || norm(s.path) !== norm(path) || !s.isReady) return { saved: false, save_problem: 'the photo is no longer the active one' };
+      const sent = editor().adjustments;
+      try {
+        await invoke(Invokes.SaveMetadataAndUpdateThumbnail, { path: s.path, adjustments: sent });
+      } catch (e) {
+        note(`persist ${relPath(ROOTS[0] ?? '', s.path)} write failed: ${String(e)}`);
+        return { saved: false, save_problem: `the sidecar could not be written: ${String(e)}` };
+      }
+      let saved: Adjustments;
+      try {
+        saved = await savedAdjustments(s.path);
+      } catch (e) {
+        return { saved: false, save_problem: `the sidecar could not be read back: ${String(e)}` };
+      }
+      refreshEdited(s.path, saved);
+      const mine = sent.masks || [];
+      const theirs = saved.masks || [];
+      if (!sameIds(mine, theirs)) {
+        return { saved: false, save_problem: `the sidecar holds ${theirs.length} mask(s) but the editor has ${mine.length}` };
+      }
+      if (expectedPatch !== undefined && !isSubset(expectedPatch, saved)) {
+        return { saved: false, save_problem: 'the saved values differ from the requested ones' };
+      }
+      return { saved: true };
+    };
+
+    // The editor may report a photo as loaded while still showing adjustments from its cache; the
+    // sidecar is what was saved, so wait until both agree on the masks before anyone edits.
+    const waitInSync = async (path: string, timeoutMs = 6000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const saved = await savedAdjustments(path);
+        const current = editor().adjustments;
+        if (sameIds(current.masks || [], saved.masks || [])) return null;
+        if (Date.now() >= deadline || disposed) {
+          return `the editor shows ${(current.masks || []).length} mask(s) but the saved sidecar has ${(saved.masks || []).length}`;
+        }
+        await sleep(150);
+      }
+    };
+
+    // Batch jobs (paste, reset) return before their sidecars are written: poll each target until the
+    // saved file satisfies `check`, and report per photo.
+    const confirmSaved = async (paths: string[], check: (saved: Adjustments) => boolean, timeoutMs = 10000) => {
+      const deadline = Date.now() + timeoutMs;
+      const pending = new Set(paths);
+      while (pending.size > 0) {
+        for (const p of [...pending]) {
+          if (check(await savedAdjustments(p))) pending.delete(p);
+        }
+        if (pending.size === 0 || Date.now() >= deadline || disposed) break;
+        await sleep(200);
+      }
+      return paths.map((p) => ({ path: relPath(ROOTS[0] ?? '', p), ok: !pending.has(p), ...(pending.has(p) ? { error: 'the saved sidecar does not show the change yet' } : {}) }));
     };
 
     const settle = async () => {
@@ -766,7 +842,11 @@ export function useMcpBridge(handlers: McpHandlers) {
       const { canvas, ctx } = canvasFrom(base.width, base.height);
       ctx.drawImage(base, 0, 0);
       if (overlay) ctx.drawImage(overlay, 0, 0, base.width, base.height);
-      return { canvas, width: base.width, height: base.height, empty: !overlay, report: maskReport(base, overlay) };
+      const report = maskReport(base, overlay);
+      const result = { canvas, width: base.width, height: base.height, empty: !overlay, report };
+      base.close();
+      overlay?.close();
+      return result;
     };
 
     // AI silhouette of the dress, then cleaned with the photo's own pixels (see cleanDress).
@@ -777,16 +857,31 @@ export function useMcpBridge(handlers: McpHandlers) {
       const prompts = userPrompt ? [userPrompt] : [DRESS_PROMPT, ...DRESS_FALLBACK_PROMPTS];
       let data: string | null = null;
       let used = '';
+      let hardError: string | null = null;
       for (const prompt of prompts) {
+        aiFailures.delete(subMaskId);
         await ai.handleGenerateAiTextMask(subMaskId, prompt);
         data = readData();
         if (data) {
           used = prompt;
           break;
         }
+        // A real failure (model missing, out of memory) is not fixed by asking with other words.
+        const why = aiFailures.get(subMaskId);
+        if (why?.startsWith('error')) {
+          hardError = why;
+          break;
+        }
       }
       if (!data) {
-        return { found: false, prompts_tried: prompts, warning: 'No dress found by the segmentation; try another prompt, or paint it with brush strokes' };
+        return {
+          found: false,
+          prompts_tried: prompts,
+          ...(hardError ? { failure: hardError } : {}),
+          warning: hardError
+            ? `The segmentation failed, so the dress could not be looked for (${hardError})`
+            : 'No dress found by the segmentation; try another prompt, or paint it with brush strokes',
+        };
       }
       const s = activeReady(path);
       // Original colours (no user grading), uncropped, so the photo lines up with the full-frame silhouette.
@@ -815,6 +910,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           report = out.report;
         }
       }
+      photo.close();
+      maskBitmap.close();
       setMasks((masks) =>
         masks.map((m) =>
           m.id !== containerId
@@ -924,20 +1021,10 @@ export function useMcpBridge(handlers: McpHandlers) {
           });
           await h.handleImageSelect(image.path, true);
           const s = await waitReady(image.path);
-          // Diagnostic: the editor can report ready with adjustments that predate the saved sidecar.
-          try {
-            await sleep(400);
-            const meta: any = await invoke(Invokes.LoadMetadata, { path: image.path });
-            const saved = meta?.adjustments && !meta.adjustments.is_null ? normalizeLoadedAdjustments(meta.adjustments) : INITIAL_ADJUSTMENTS;
-            const sameRevision = revisionOf(saved) === revisionOf(editor().adjustments);
-            if (!sameRevision) {
-              note(
-                `open_photo MISMATCH ${relPath(root, image.path)}: editor masks=${(editor().adjustments.masks || []).length} ` +
-                  `sidecar masks=${(saved.masks || []).length} (editor state differs from the saved sidecar)`,
-              );
-            }
-          } catch (e) {
-            note(`open_photo sync check failed: ${String(e)}`);
+          const outOfSync = await waitInSync(image.path);
+          if (outOfSync) {
+            note(`open_photo OUT OF SYNC ${relPath(root, image.path)}: ${outOfSync}`);
+            fail(`The photo opened but ${outOfSync}; do not edit it yet. Call open_photo again.`);
           }
           return { ...summary(root, image), width: s.width, height: s.height, revision: revisionOf(editor().adjustments) };
         }
@@ -1016,11 +1103,23 @@ export function useMcpBridge(handlers: McpHandlers) {
         }
 
         case 'paste_adjustments': {
-          if (!editor().copiedAdjustments) fail('Nothing copied; call copy_adjustments first');
+          const copied = editor().copiedAdjustments as any;
+          if (!copied) fail('Nothing copied; call copy_adjustments first');
           const targets = (args.paths as string[]).map((p) => entryFor(p).path);
+          // What the paste is going to write: same rule as handlePasteAdjustments. Masks and lens data are
+          // rewritten on the way in (new ids, resolved lens), so they are not part of the check.
+          const rules = useSettingsStore.getState().appSettings?.copyPasteSettings;
+          const expected: Record<string, unknown> = {};
+          for (const key of rules?.includedAdjustments ?? []) {
+            if (!Object.prototype.hasOwnProperty.call(copied, key)) continue;
+            if (['masks', 'aiPatches', 'lensMaker', 'lensModel', 'lensDistortionParams'].includes(key)) continue;
+            const value = copied[key];
+            if (rules?.mode === PasteMode.Merge && JSON.stringify(value) === JSON.stringify((INITIAL_ADJUSTMENTS as any)[key])) continue;
+            expected[key] = value;
+          }
           h.handlePasteAdjustments(targets);
-          await sleep(600);
-          return { pasted_to: targets.map((p) => relPath(root, p)) };
+          const files = await confirmSaved(targets, (saved) => isSubset(expected, saved));
+          return { ok: files.every((f) => f.ok), files, checked_keys: Object.keys(expected).length };
         }
 
         case 'set_view': {
@@ -1069,6 +1168,15 @@ export function useMcpBridge(handlers: McpHandlers) {
             if (typeof reference === 'number' && typeof value !== 'number') fail(`${key} must be a number`);
             if (typeof reference === 'boolean' && typeof value !== 'boolean') fail(`${key} must be a boolean`);
           }
+          const clamped: Record<string, { asked: number; used: number }> = {};
+          for (const [key, value] of Object.entries(patch)) {
+            const range = ADJUSTMENT_RANGES[key];
+            if (range && typeof value === 'number' && (value < range[0] || value > range[1])) {
+              const used = Math.min(range[1], Math.max(range[0], value));
+              patch[key] = used;
+              clamped[key] = { asked: value, used };
+            }
+          }
           const before = revisionOf(current);
           const merged = deepMerge(current, patch);
           tools.setAdjustments(() => merged);
@@ -1076,7 +1184,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           const saved = await persist(s.path, patch);
           return {
             applied: true,
-            saved,
+            ...(Object.keys(clamped).length ? { clamped } : {}),
+            ...saved,
             revision: revisionOf(editor().adjustments),
             previous_revision: before,
             history_index: editor().historyIndex,
@@ -1086,8 +1195,9 @@ export function useMcpBridge(handlers: McpHandlers) {
         case 'reset_adjustments': {
           const targets = (args.paths as string[]).map((p) => entryFor(p).path);
           h.handleResetAdjustments(targets);
-          await sleep(500);
-          return { reset: targets.map((p) => relPath(root, p)) };
+          const initial = revisionOf(INITIAL_ADJUSTMENTS);
+          const files = await confirmSaved(targets, (saved) => (saved.masks || []).length === 0 && revisionOf(saved) === initial);
+          return { ok: files.every((f) => f.ok), files };
         }
 
         case 'undo':
@@ -1100,7 +1210,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           if (editor().historyIndex === before) fail(op === 'undo' ? 'Nothing to undo' : 'Nothing to redo');
           await settle();
           const saved = await persist(s.path);
-          return { saved, revision: revisionOf(editor().adjustments), history_index: editor().historyIndex, history_length: editor().history.length };
+          return { ...saved, revision: revisionOf(editor().adjustments), history_index: editor().historyIndex, history_length: editor().history.length };
         }
 
         case 'preview': {
@@ -1149,6 +1259,8 @@ export function useMcpBridge(handlers: McpHandlers) {
               return [sources[i].label, { ...statsOf(small), luma_grid_3x3: lumaGrid(small) }];
             }),
           );
+          // Full-size decoded frames hold tens of megabytes each; do not wait for the garbage collector.
+          sources.forEach(({ bitmap }) => bitmap.close());
           return {
             path: relPath(root, image.path),
             revision: revisionOf(adjustments),
@@ -1245,16 +1357,20 @@ export function useMcpBridge(handlers: McpHandlers) {
           }
           setMasks((masks) => [...masks.filter((m) => !replaced.has(m.id)), container]);
           await settle();
+          for (const sm of subMasks) aiFailures.delete(sm.id);
           for (const generate of generators) await generate();
           const result = findMask(container.id);
           const aiIds = new Set(specs.map((spec, i) => (String(spec.type).startsWith('ai-') ? subMasks[i].id : null)).filter(Boolean));
           const missing = result.subMasks.filter((sm: SubMask) => aiIds.has(sm.id) && !sm.parameters?.maskDataBase64);
+          const causes = missing.map((sm: SubMask) => aiFailures.get(sm.id)).filter(Boolean);
           const saved = await persist(s.path);
           let check: Record<string, unknown> | undefined;
           if (dressReports.length && args.check !== false) {
             // Numbers an agent without eyes can act on: where the mask landed and what it covers.
             const { base, overlay } = await overlayParts(s.path, container.id, 400);
             const rep: any = maskReport(base, overlay);
+            base.close();
+            overlay?.close();
             check = {
               coverage_pct: rep.coverage_pct,
               bbox: rep.bbox,
@@ -1268,10 +1384,12 @@ export function useMcpBridge(handlers: McpHandlers) {
             sub_mask_ids: subMasks.map((sm) => sm.id),
             masks_total: (editor().adjustments.masks || []).length,
             ...(replaced.size ? { replaced: [...replaced] } : {}),
-            saved,
+            ...saved,
             revision: revisionOf(editor().adjustments),
             ...(dressReports.length ? { dress: dressReports.length === 1 ? dressReports[0] : dressReports, ...(check ? { check } : {}) } : {}),
-            ...(missing.length ? { warning: `Segmentation produced no mask for ${missing.length} component(s); inspect with mask_overlay` } : {}),
+            ...(missing.length
+              ? { warning: `Segmentation produced no mask for ${missing.length} component(s)${causes.length ? ` (${causes.join('; ')})` : ''}; inspect with mask_overlay` }
+              : {}),
           };
         }
 
@@ -1317,7 +1435,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           );
           await settle();
           const saved = await persist(s.path);
-          return { saved, mask: describeMask(findMask(args.mask_id)), revision: revisionOf(editor().adjustments) };
+          return { ...saved, mask: describeMask(findMask(args.mask_id)), revision: revisionOf(editor().adjustments) };
         }
 
         case 'delete_mask': {
@@ -1326,7 +1444,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           setMasks((masks) => masks.filter((m) => m.id !== args.mask_id));
           await settle();
           const saved = await persist(s.path);
-          return { saved, remaining: (editor().adjustments.masks || []).length, revision: revisionOf(editor().adjustments) };
+          return { ...saved, remaining: (editor().adjustments.masks || []).length, revision: revisionOf(editor().adjustments) };
         }
 
         case 'select_dress': {
@@ -1422,6 +1540,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             const { base, overlay } = await overlayParts(image.path, args.mask_id, maxDim);
             bitmap = base;
             out.mask = maskReport(base, overlay);
+            overlay?.close();
           } else {
             const adjustments = await adjustmentsFor(image.path);
             out.revision = revisionOf(adjustments);
@@ -1441,6 +1560,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           out.region = r ?? null;
           out.stats = statsOf(small);
           out.luma_grid_3x3 = lumaGrid(small);
+          bitmap.close();
           return out;
         }
 
@@ -1477,7 +1597,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           const saved = await persist(s.path);
           const a = editor().adjustments;
           return {
-            saved,
+            ...saved,
             revision: revisionOf(a),
             orientation_steps: a.orientationSteps,
             flip_horizontal: a.flipHorizontal,
@@ -1501,7 +1621,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           if (changed.length === 0) fail('Auto adjust changed nothing');
           const saved = await persist(s.path);
           return {
-            saved,
+            ...saved,
             mode,
             revision: revisionOf(after),
             changed: Object.fromEntries(changed.filter((k) => typeof after[k] !== 'object').map((k) => [k, after[k]])),
@@ -1573,7 +1693,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           await settle();
           const saved = await persist(s.path);
           return {
-            saved,
+            ...saved,
             preset: preset.name,
             revision: revisionOf(editor().adjustments),
             changed: revisionOf(editor().adjustments) !== before,
@@ -1582,13 +1702,7 @@ export function useMcpBridge(handlers: McpHandlers) {
         }
 
         case 'describe_adjustments': {
-          const ranges: Record<string, [number, number]> = {
-            exposure: [-5, 5], brightness: [-100, 100], contrast: [-100, 100], highlights: [-100, 100], shadows: [-100, 100],
-            whites: [-100, 100], blacks: [-100, 100], saturation: [-100, 100], vibrance: [-100, 100], clarity: [-100, 100],
-            structure: [-100, 100], dehaze: [-100, 100], temperature: [-100, 100], tint: [-100, 100], hue: [-100, 100],
-            sharpness: [0, 100], lumaNoiseReduction: [0, 100], colorNoiseReduction: [0, 100], grainAmount: [0, 100],
-            vignetteAmount: [-100, 100], rotation: [-45, 45],
-          };
+          const ranges = ADJUSTMENT_RANGES;
           const simple: Record<string, unknown> = {};
           const structured: Record<string, unknown> = {};
           for (const [key, value] of Object.entries(INITIAL_ADJUSTMENTS as Record<string, any>)) {

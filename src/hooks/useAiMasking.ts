@@ -29,6 +29,10 @@ const getTransformAdjustments = (adj: Adjustments) => ({
   lensVignetteEnabled: adj.lensVignetteEnabled,
 });
 
+// Why the last segmentation of a sub-mask failed or came back empty. The toast is gone in seconds;
+// the MCP bridge reads this to tell an agent the real cause instead of "no mask produced".
+export const aiFailures = new Map<string, string>();
+
 export function useAiMasking() {
   const { setAdjustments } = useEditorActions();
   const setEditor = useEditorStore((state) => state.setEditor);
@@ -354,6 +358,7 @@ export function useAiMasking() {
       updateSubMask(subMaskId, { parameters: mergedParameters });
     } catch (error) {
       if (!String(error).includes('cancelled')) {
+        aiFailures.set(subMaskId, `error: ${error}`);
         toast.error(`AI Mask Failed: ${error}`);
       }
     } finally {
@@ -422,9 +427,13 @@ export function useAiMasking() {
       const mergedParameters = { ...(subMask?.parameters || {}), ...newParameters };
       patchesSentToBackend.delete(subMaskId);
       updateSubMask(subMaskId, { parameters: mergedParameters });
-      if (noResult) toast.error(`AI Foreground Mask Failed: ${noResult}`);
+      if (noResult) {
+        aiFailures.set(subMaskId, `no result: ${noResult}`);
+        toast.error(`AI Foreground Mask Failed: ${noResult}`);
+      }
     } catch (error) {
       if (!String(error).includes('cancelled')) {
+        aiFailures.set(subMaskId, `error: ${error}`);
         toast.error(`AI Foreground Mask Failed: ${error}`);
       }
     } finally {
@@ -456,9 +465,13 @@ export function useAiMasking() {
       const mergedParameters = { ...(subMask?.parameters || {}), ...newParameters };
       patchesSentToBackend.delete(subMaskId);
       updateSubMask(subMaskId, { parameters: mergedParameters });
-      if (noResult) toast.error(`AI Sky Mask Failed: ${noResult}`);
+      if (noResult) {
+        aiFailures.set(subMaskId, `no result: ${noResult}`);
+        toast.error(`AI Sky Mask Failed: ${noResult}`);
+      }
     } catch (error) {
       if (!String(error).includes('cancelled')) {
+        aiFailures.set(subMaskId, `error: ${error}`);
         toast.error(`AI Sky Mask Failed: ${error}`);
       }
     } finally {
@@ -491,9 +504,13 @@ export function useAiMasking() {
       const mergedParameters = { ...(subMask?.parameters || {}), ...newParameters };
       patchesSentToBackend.delete(subMaskId);
       updateSubMask(subMaskId, { parameters: mergedParameters });
-      if (noResult) toast.error(`AI Text Mask Failed: ${noResult}`);
+      if (noResult) {
+        aiFailures.set(subMaskId, `no result: ${noResult}`);
+        toast.error(`AI Text Mask Failed: ${noResult}`);
+      }
     } catch (error) {
       if (!String(error).includes('cancelled')) {
+        aiFailures.set(subMaskId, `error: ${error}`);
         toast.error(`AI Text Mask Failed: ${error}`);
       }
     } finally {
@@ -528,9 +545,13 @@ export function useAiMasking() {
       const mergedParameters = { ...subMask.parameters, ...newParameters };
       patchesSentToBackend.delete(subMaskId);
       updateSubMask(subMaskId, { parameters: mergedParameters });
-      if (noResult) toast.error(`AI Face Mask Failed: ${noResult}`);
+      if (noResult) {
+        aiFailures.set(subMaskId, `no result: ${noResult}`);
+        toast.error(`AI Face Mask Failed: ${noResult}`);
+      }
     } catch (error) {
       if (!String(error).includes('cancelled')) {
+        aiFailures.set(subMaskId, `error: ${error}`);
         toast.error(`AI Face Mask Failed: ${error}`);
       }
     } finally {

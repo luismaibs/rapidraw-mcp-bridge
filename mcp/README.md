@@ -60,6 +60,20 @@ when the model accepts image input; `analyze_photo` numbers work either way.
 - Mutating tools verify the saved result (rating/flag/color/tags re-read from metadata, adjustments
   compared with the persisted sidecar, export checked on disk) instead of trusting the UI.
 - `set_adjustments` can carry `expected_revision` to refuse edits on a photo that changed meanwhile.
+  Values outside the slider range are kept inside it and reported in `clamped`.
+- `saved: true` means the sidecar on disk was written and read back with the same masks (and the requested
+  values). When it is `false`, `save_problem` says why. Masks are compared by id because AI bitmaps are stored apart.
+- `open_photo` waits until the editor agrees with the saved sidecar and refuses otherwise, so an edit never
+  starts from a stale cache. `paste_adjustments` and `reset_adjustments` return `ok` plus one row per photo,
+  confirmed from the saved sidecar (both finish their writes after the editor has already answered).
+- When a segmentation fails, the reply carries the real cause (`failure` / the warning text), not just "no mask".
+
+## Diagnosing a failure
+
+Every call is a line in `%APPDATA%\RapidRAW-MCP\bridge.log` (UTC; 2 MB, one older generation) written by the
+server (`srv <pid>`), the bridge and the editor window (`app`), all with the same 8-character call id.
+Look for `TIMEOUT`, `NOT delivered`, `OUT OF SYNC`, `STOPPED`, `rejected`. `python repro.py <busy|abandon|reopen|minimized|verify>`
+provokes the usual suspects on disposable copies.
 
 ## For agents that cannot see images
 
