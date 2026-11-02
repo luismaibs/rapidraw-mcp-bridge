@@ -83,9 +83,28 @@ const isSubset = (patch: any, actual: any): boolean => {
   return JSON.stringify(patch) === JSON.stringify(actual);
 };
 
+// A painted mask can hold thousands of points; by default report one line per stroke instead.
+const describeLines = (lines: any[]) =>
+  lines.map((line, index) => {
+    const points: Array<{ x: number; y: number }> = Array.isArray(line?.points) ? line.points : [];
+    const xs = points.map((p) => p.x);
+    const ys = points.map((p) => p.y);
+    return {
+      index,
+      tool: line?.tool,
+      brush_size: line?.brushSize,
+      feather: line?.feather,
+      points: points.length,
+      bbox: points.length
+        ? { x1: Math.round(Math.min(...xs)), y1: Math.round(Math.min(...ys)), x2: Math.round(Math.max(...xs)), y2: Math.round(Math.max(...ys)) }
+        : null,
+    };
+  });
+
 // Drop AI bitmaps so mask descriptions stay small and are never echoed back as edits.
-const describeSubMask = (sm: SubMask) => {
+const describeSubMask = (sm: SubMask, full = false) => {
   const { maskDataBase64, ...params } = sm.parameters || {};
+  const parameters: any = !full && Array.isArray(params.lines) ? { ...params, lines: describeLines(params.lines) } : params;
   return {
     id: sm.id,
     type: sm.type,
@@ -93,12 +112,12 @@ const describeSubMask = (sm: SubMask) => {
     invert: sm.invert,
     opacity: sm.opacity,
     visible: sm.visible,
-    parameters: params,
+    parameters,
     has_mask_data: !!maskDataBase64,
   };
 };
 
-const describeMask = (c: MaskContainer) => {
+const describeMask = (c: MaskContainer, full = false) => {
   const changed = Object.keys(c.adjustments).filter(
     (k) => k !== 'activeTools' && JSON.stringify(c.adjustments[k]) !== JSON.stringify((INITIAL_MASK_ADJUSTMENTS as any)[k]),
   );
@@ -108,7 +127,7 @@ const describeMask = (c: MaskContainer) => {
     visible: c.visible,
     invert: c.invert,
     opacity: c.opacity,
-    sub_masks: c.subMasks.map(describeSubMask),
+    sub_masks: c.subMasks.map((sm) => describeSubMask(sm, full)),
     adjustments: Object.fromEntries(changed.map((k) => [k, c.adjustments[k]])),
   };
 };
@@ -235,6 +254,263 @@ const coverageOf = (overlay: ImageBitmap | null, width: number, height: number) 
       centroid: hard ? { x: round(cx / hard), y: round(cy / hard) } : null,
     },
   };
+};
+
+// ---------------------------------------------------------------------------------------------
+// Dress selection. The AI silhouette often takes more than the dress (the bride's face, hair and
+// arms, a bridesmaid's gown, the groom's shirt). It is cleaned with the photo's own pixels so that
+// only the dress stays: colours that differ from the dress, dark hair, stray islands and anything
+// the caller excluded are dropped, and the cleaned bitmap replaces the AI one.
+// ---------------------------------------------------------------------------------------------
+const DRESS_PROMPT = 'white wedding dress of the bride';
+const DRESS_FALLBACK_PROMPTS = ['wedding dress', "bride's long white gown skirt", 'white gown'];
+const DRESS_WORK_SIDE = 800;
+
+type Box = { x1: number; y1: number; x2: number; y2: number };
+
+const LINEAR_RGB = (() => {
+  const table = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    table[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  return table;
+})();
+
+const labPixel = (r: number, g: number, b: number, out: Float32Array, o: number) => {
+  const R = LINEAR_RGB[r], G = LINEAR_RGB[g], B = LINEAR_RGB[b];
+  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f((0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047);
+  const fy = f(0.2126 * R + 0.7152 * G + 0.0722 * B);
+  const fz = f((0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883);
+  out[o] = 116 * fy - 16;
+  out[o + 1] = 500 * (fx - fy);
+  out[o + 2] = 200 * (fy - fz);
+};
+
+const percentileOf = (values: ArrayLike<number>, p: number) => {
+  const sorted = Float32Array.from(values as ArrayLike<number>).sort();
+  return sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0;
+};
+
+// 3x3 grow or shrink; neighbours outside the frame are ignored so a dress touching the edge keeps its edge.
+const morph3 = (src: Uint8Array, W: number, H: number, grow: boolean) => {
+  const out = new Uint8Array(src.length);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      let v = grow ? 0 : 1;
+      for (let dy = -1; dy <= 1 && (grow ? !v : v); dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= W) continue;
+          const s = src[yy * W + xx];
+          if (grow && s) { v = 1; break; }
+          if (!grow && !s) { v = 0; break; }
+        }
+      }
+      out[y * W + x] = v;
+    }
+  }
+  return out;
+};
+
+const labelComponents = (bin: Uint8Array, W: number, H: number) => {
+  const labels = new Int32Array(bin.length);
+  const areas: number[] = [0];
+  const boxes: Box[] = [{ x1: 0, y1: 0, x2: 0, y2: 0 }];
+  const stack = new Int32Array(bin.length);
+  let n = 0;
+  for (let start = 0; start < bin.length; start++) {
+    if (!bin[start] || labels[start]) continue;
+    n++;
+    let sp = 0, area = 0, x1 = W, y1 = H, x2 = 0, y2 = 0;
+    stack[sp++] = start;
+    labels[start] = n;
+    while (sp) {
+      const p = stack[--sp];
+      const x = p % W, y = (p / W) | 0;
+      area++;
+      if (x < x1) x1 = x; if (x > x2) x2 = x; if (y < y1) y1 = y; if (y > y2) y2 = y;
+      if (x > 0 && bin[p - 1] && !labels[p - 1]) { labels[p - 1] = n; stack[sp++] = p - 1; }
+      if (x < W - 1 && bin[p + 1] && !labels[p + 1]) { labels[p + 1] = n; stack[sp++] = p + 1; }
+      if (y > 0 && bin[p - W] && !labels[p - W]) { labels[p - W] = n; stack[sp++] = p - W; }
+      if (y < H - 1 && bin[p + W] && !labels[p + W]) { labels[p + W] = n; stack[sp++] = p + W; }
+    }
+    areas.push(area);
+    boxes.push({ x1: x1 / W, y1: y1 / H, x2: (x2 + 1) / W, y2: (y2 + 1) / H });
+  }
+  return { labels, areas, boxes, count: n };
+};
+
+const insideBox = (x: number, y: number, b: Box) => x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2;
+
+type DressCleanOptions = { region?: Box; exclude?: Box[]; chroma_scale?: number; dark_ratio?: number };
+
+// gray: AI silhouette (0-255), rgba: the photo at the same size. Returns a soft 0-255 "keep" map.
+const cleanDress = (gray: Uint8Array, rgba: Uint8ClampedArray, W: number, H: number, opts: DressCleanOptions) => {
+  const N = W * H;
+  const picked = new Uint8Array(N);
+  let total = 0;
+  for (let i = 0; i < N; i++) if (gray[i] > 127) { picked[i] = 1; total++; }
+  if (total === 0) return { keep: new Uint8Array(N), report: { silhouette_px: 0, empty: true } as Record<string, unknown> };
+
+  const lab = new Float32Array(N * 3);
+  const idx: number[] = [];
+  for (let i = 0; i < N; i++) {
+    if (!picked[i]) continue;
+    labPixel(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], lab, i * 3);
+    idx.push(i);
+  }
+
+  const scale = opts.chroma_scale ?? 1;
+  const chroma = (i: number) => Math.hypot(lab[i * 3 + 1], lab[i * 3 + 2]);
+  // The dress colour is read from the calm, lit half of a set of pixels: robust to skin and hair inside it.
+  const colourOf = (pixels: number[]) => {
+    const lightFloor = percentileOf(pixels.map((i) => lab[i * 3]), 0.25);
+    const lit = pixels.filter((i) => lab[i * 3] >= lightFloor);
+    const chromaMid = percentileOf(lit.map(chroma), 0.5);
+    const calm = lit.filter((i) => chroma(i) <= chromaMid);
+    const ref = calm.length ? calm : lit;
+    const a = percentileOf(ref.map((i) => lab[i * 3 + 1]), 0.5);
+    const b = percentileOf(ref.map((i) => lab[i * 3 + 2]), 0.5);
+    const l = percentileOf(ref.map((i) => lab[i * 3]), 0.5);
+    const spread = percentileOf(ref.map((i) => Math.hypot(lab[i * 3 + 1] - a, lab[i * 3 + 2] - b)), 0.9);
+    return { a, b, l, spread };
+  };
+  const exclude = opts.exclude ?? [];
+  let byColor = 0, byDark = 0, bySkin = 0, byBox = 0;
+  const pass = (c: { a: number; b: number; l: number; spread: number }) => {
+    const keep = new Uint8Array(N);
+    // Lighting changes across a dress (warm on one side, cool on the other), so colour is only used to
+    // drop real outliers. Skin is judged by its own hue, not by distance from the dress.
+    const threshold = Math.max(22, 3 * c.spread) * scale;
+    const darkLimit = (opts.dark_ratio ?? 0.4) * c.l;
+    byColor = byDark = bySkin = byBox = 0;
+    for (const i of idx) {
+      const x = (i % W) / W, y = ((i / W) | 0) / H;
+      if ((opts.region && !insideBox(x, y, opts.region)) || exclude.some((b) => insideBox(x, y, b))) { byBox++; continue; }
+      const L = lab[i * 3], a = lab[i * 3 + 1], b = lab[i * 3 + 2];
+      if (L < darkLimit) { byDark++; continue; }
+      const hue = (Math.atan2(b, a) * 180) / Math.PI;
+      if (hue >= 28 && hue <= 80 && Math.hypot(a, b) >= 13 * scale && L <= 78) { bySkin++; continue; }
+      // A blue cast on the dress is what the caller wants to treat, so bluish pixels are never "outliers".
+      if (Math.hypot(a - c.a, b - c.b) > threshold && b > -2) { byColor++; continue; }
+      keep[i] = 1;
+    }
+    return { keep, threshold };
+  };
+  const openAndLabel = (keep: Uint8Array) => {
+    // Cut hair strands and the thin bridges made by hands and arms before looking for pieces.
+    let opened = keep;
+    for (let k = 0; k < 2; k++) opened = morph3(opened, W, H, false);
+    for (let k = 0; k < 2; k++) opened = morph3(opened, W, H, true);
+    return { opened, comps: labelComponents(opened, W, H) };
+  };
+
+  // Pass 1 finds the biggest piece (the dress); pass 2 re-reads the colour from that piece alone.
+  const first = pass(colourOf(idx));
+  const firstPieces = openAndLabel(first.keep);
+  let anchor = 0;
+  for (let c = 1; c <= firstPieces.comps.count; c++) if (!anchor || firstPieces.comps.areas[c] > firstPieces.comps.areas[anchor]) anchor = c;
+  const anchorPixels = anchor ? idx.filter((i) => firstPieces.comps.labels[i] === anchor) : idx;
+  const { keep: keep0, threshold } = pass(colourOf(anchorPixels.length > 200 ? anchorPixels : idx));
+
+  const { comps } = openAndLabel(keep0);
+  const biggest = comps.areas.slice(1).reduce((m, a) => Math.max(m, a), 0);
+  const minArea = Math.max(biggest * 0.02, N * 0.0003);
+  let main = 0;
+  for (let c = 1; c <= comps.count; c++) if (!main || comps.areas[c] > comps.areas[main]) main = c;
+  // Pieces of the same dress are small and sit next to the main piece (the bodice above the bouquet,
+  // lace on the train). A big separate piece is another person's gown, or something else entirely.
+  // "Belongs to the dress" = centred inside the main piece's width and not hanging below it.
+  const touches = (b: Box) => {
+    if (!main) return false;
+    const m = comps.boxes[main];
+    const cx = (b.x1 + b.x2) / 2;
+    return cx >= m.x1 - 0.02 && cx <= m.x2 + 0.02 && b.y2 <= m.y2 + 0.02;
+  };
+  const keepLabel = new Uint8Array(comps.count + 1);
+  let kept = 0, droppedByShade = 0;
+  for (let c = 1; c <= comps.count; c++) {
+    if (comps.areas[c] < minArea) continue;
+    if (c !== main && (comps.areas[c] > comps.areas[main] * 0.4 || !touches(comps.boxes[c]))) { droppedByShade++; continue; }
+    keepLabel[c] = 1;
+    kept++;
+  }
+  const body = new Uint8Array(N);
+  for (let i = 0; i < N; i++) if (keepLabel[comps.labels[i]]) body[i] = 1;
+  const final = morph3(body, W, H, true);
+  for (let i = 0; i < N; i++) if (!keep0[i] && picked[i] && !body[i]) final[i] = 0;
+
+  // Soften the edge by one pixel so the cut is not a hard staircase.
+  const soft = new Uint8Array(N);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      let sum = 0, cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= W) continue;
+          sum += final[yy * W + xx]; cnt++;
+        }
+      }
+      soft[y * W + x] = Math.round((sum / cnt) * 255);
+    }
+  }
+  let keptPx = 0;
+  for (let i = 0; i < N; i++) if (final[i] && picked[i]) keptPx++;
+  const pct = (v: number) => Math.round((v / total) * 1000) / 10;
+  return {
+    keep: soft,
+    report: {
+      silhouette_px: total,
+      kept_pct: pct(keptPx),
+      removed_by_color_pct: pct(byColor),
+      removed_by_skin_pct: pct(bySkin),
+      removed_by_dark_pct: pct(byDark),
+      removed_by_box_pct: pct(byBox),
+      pieces_kept: kept,
+      pieces_dropped: comps.count - kept,
+      pieces_dropped_by_shade: droppedByShade,
+      color_threshold: Math.round(threshold * 10) / 10,
+      empty: keptPx === 0,
+    } as Record<string, unknown>,
+  };
+};
+
+const toBox = (v: any): Box | undefined => {
+  if (!v || typeof v !== 'object') return undefined;
+  const nums = [v.x1, v.y1, v.x2, v.y2];
+  if (nums.some((n) => typeof n !== 'number' || n < 0 || n > 1)) fail('region/exclude boxes need x1,y1,x2,y2 as fractions 0-1');
+  return { x1: Math.min(v.x1, v.x2), y1: Math.min(v.y1, v.y2), x2: Math.max(v.x1, v.x2), y2: Math.max(v.y1, v.y2) };
+};
+
+// The AI bitmap must keep its own size (the renderer maps it with the full image scale), so the small
+// "keep" map is stretched over it and multiplied in: black removes, white leaves the AI value.
+const applyKeepToMask = async (maskBitmap: ImageBitmap, keep: Uint8Array, W: number, H: number) => {
+  const { canvas, ctx } = canvasFrom(maskBitmap.width, maskBitmap.height);
+  ctx.drawImage(maskBitmap, 0, 0);
+  const small = canvasFrom(W, H);
+  const img = small.ctx.createImageData(W, H);
+  for (let i = 0; i < W * H; i++) {
+    const v = keep[i];
+    img.data[i * 4] = v;
+    img.data[i * 4 + 1] = v;
+    img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  small.ctx.putImageData(img, 0, 0);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(small.canvas, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) fail('Could not encode the cleaned mask');
+  return `data:image/png;base64,${await blobToBase64(blob!)}`;
 };
 
 const GRID = 3;
@@ -477,6 +753,64 @@ export function useMcpBridge(handlers: McpHandlers) {
       ctx.drawImage(base, 0, 0);
       if (overlay) ctx.drawImage(overlay, 0, 0, base.width, base.height);
       return { canvas, width: base.width, height: base.height, empty: !overlay, report: maskReport(base, overlay) };
+    };
+
+    // AI silhouette of the dress, then cleaned with the photo's own pixels (see cleanDress).
+    const dressSilhouette = async (path: string, containerId: string, subMaskId: string, userPrompt: string | undefined, options: DressCleanOptions) => {
+      const ai = toolsRef.current.ai;
+      const readData = () =>
+        (findMask(containerId).subMasks.find((sm: SubMask) => sm.id === subMaskId)?.parameters?.maskDataBase64 as string | null | undefined) ?? null;
+      const prompts = userPrompt ? [userPrompt] : [DRESS_PROMPT, ...DRESS_FALLBACK_PROMPTS];
+      let data: string | null = null;
+      let used = '';
+      for (const prompt of prompts) {
+        await ai.handleGenerateAiTextMask(subMaskId, prompt);
+        data = readData();
+        if (data) {
+          used = prompt;
+          break;
+        }
+      }
+      if (!data) {
+        return { found: false, prompts_tried: prompts, warning: 'No dress found by the segmentation; try another prompt, or paint it with brush strokes' };
+      }
+      const s = activeReady(path);
+      // Original colours (no user grading), uncropped, so the photo lines up with the full-frame silhouette.
+      const plain = { ...getOriginalAdjustments(editor().adjustments), crop: null, aspectRatio: INITIAL_ADJUSTMENTS.aspectRatio } as Adjustments;
+      const photo = await render(s.path, plain, DRESS_WORK_SIDE);
+      const maskBitmap = await createImageBitmap(await (await fetch(data)).blob());
+      const W = photo.width, H = photo.height;
+      let cleaned = data;
+      let report: Record<string, unknown>;
+      if (Math.abs(maskBitmap.width / maskBitmap.height - W / H) > 0.03) {
+        report = { skipped: 'photo and silhouette do not line up (rotated or odd aspect); only the AI silhouette was kept' };
+      } else {
+        const grayCanvas = canvasFrom(W, H);
+        grayCanvas.ctx.drawImage(maskBitmap, 0, 0, W, H);
+        const g = grayCanvas.ctx.getImageData(0, 0, W, H).data;
+        const gray = new Uint8Array(W * H);
+        for (let i = 0; i < gray.length; i++) gray[i] = g[i * 4];
+        const photoCanvas = canvasFrom(W, H);
+        photoCanvas.ctx.drawImage(photo, 0, 0);
+        const rgba = photoCanvas.ctx.getImageData(0, 0, W, H).data;
+        const out = cleanDress(gray, rgba, W, H, options);
+        if (out.report.empty) {
+          report = { ...out.report, warning: 'Cleaning removed everything, so the AI silhouette was kept. Try chroma_scale above 1, or drop region/exclude.' };
+        } else {
+          cleaned = await applyKeepToMask(maskBitmap, out.keep, W, H);
+          report = out.report;
+        }
+      }
+      setMasks((masks) =>
+        masks.map((m) =>
+          m.id !== containerId
+            ? m
+            : { ...m, subMasks: m.subMasks.map((sm) => (sm.id === subMaskId ? { ...sm, parameters: { ...sm.parameters, prompt: used, maskDataBase64: cleaned } } : sm)) },
+        ),
+      );
+      editor().patchesSentToBackend.delete(subMaskId);
+      await settle();
+      return { found: true, prompt: used, ...report };
     };
 
     const handle = async (op: string, args: Args): Promise<unknown> => {
@@ -802,7 +1136,8 @@ export function useMcpBridge(handlers: McpHandlers) {
 
         case 'list_masks': {
           activeReady(args.path);
-          return { revision: revisionOf(editor().adjustments), masks: (editor().adjustments.masks || []).map(describeMask) };
+          const full = args.detail === 'full';
+          return { revision: revisionOf(editor().adjustments), masks: (editor().adjustments.masks || []).map((m) => describeMask(m, full)) };
         }
 
         case 'add_mask': {
@@ -814,13 +1149,27 @@ export function useMcpBridge(handlers: McpHandlers) {
           for (const key of Object.keys(adjPatch)) {
             if (!(key in INITIAL_MASK_ADJUSTMENTS)) fail(`Unknown mask adjustment: ${key}`);
           }
-          const allowed = new Set<string>([Mask.Linear, Mask.Radial, Mask.Brush, Mask.All, Mask.AiSubject, Mask.AiForeground, Mask.AiSky, Mask.AiText, Mask.AiFace]);
+          const allowed = new Set<string>([Mask.Linear, Mask.Radial, Mask.Brush, Mask.All, Mask.AiSubject, Mask.AiForeground, Mask.AiSky, Mask.AiText, Mask.AiFace, 'ai-dress']);
           const generators: Array<() => Promise<void>> = [];
+          const containerId = uuidv4();
+          const dressReports: Record<string, unknown>[] = [];
           const subMasks = specs.map((spec) => {
             if (!allowed.has(spec.type)) fail(`Unsupported mask type ${spec.type}`);
-            const sm: any = createSubMask(spec.type, { width: dim.width, height: dim.height }, spec.mode);
+            const isDress = spec.type === 'ai-dress';
+            const sm: any = createSubMask(isDress ? Mask.AiText : spec.type, { width: dim.width, height: dim.height }, spec.mode);
             const params = spec.params ?? {};
-            if (spec.type === Mask.Brush) {
+            if (isDress) {
+              const options: DressCleanOptions = {
+                region: toBox(params.region),
+                exclude: Array.isArray(params.exclude) ? params.exclude.map(toBox).filter((b: Box | undefined): b is Box => !!b) : [],
+                chroma_scale: typeof params.chroma_scale === 'number' ? params.chroma_scale : undefined,
+                dark_ratio: typeof params.dark_ratio === 'number' ? params.dark_ratio : undefined,
+              };
+              sm.parameters = { ...sm.parameters, prompt: params.prompt || DRESS_PROMPT, grow: params.grow ?? 0, feather: params.feather ?? 0.1 };
+              generators.push(async () => {
+                dressReports.push(await dressSilhouette(s.path, containerId, sm.id, params.prompt, options));
+              });
+            } else if (spec.type === Mask.Brush) {
               sm.parameters = { lines: toLines(params.lines ?? [], dim) };
             } else if (spec.type === Mask.AiText) {
               if (!params.prompt) fail('ai-text needs params.prompt');
@@ -853,25 +1202,46 @@ export function useMcpBridge(handlers: McpHandlers) {
           });
           const container: MaskContainer = {
             ...INITIAL_MASK_CONTAINER,
-            id: uuidv4(),
+            id: containerId,
             name: args.name || 'MCP mask',
             invert: !!args.invert,
             opacity: typeof args.opacity === 'number' ? args.opacity : 100,
             adjustments: deepMerge(INITIAL_MASK_ADJUSTMENTS, adjPatch),
             subMasks,
           };
-          setMasks((masks) => [...masks, container]);
+          // Replacing in the same step keeps one dress mask per photo even if the editor state is stale.
+          const replaced = new Set<string>(typeof args.replace_mask_id === 'string' ? [args.replace_mask_id] : []);
+          if (typeof args.replace_name === 'string') {
+            for (const m of editor().adjustments.masks || []) if (m.name === args.replace_name) replaced.add(m.id);
+          }
+          setMasks((masks) => [...masks.filter((m) => !replaced.has(m.id)), container]);
           await settle();
           for (const generate of generators) await generate();
           const result = findMask(container.id);
           const aiIds = new Set(specs.map((spec, i) => (String(spec.type).startsWith('ai-') ? subMasks[i].id : null)).filter(Boolean));
           const missing = result.subMasks.filter((sm: SubMask) => aiIds.has(sm.id) && !sm.parameters?.maskDataBase64);
           const saved = await persist(s.path);
+          let check: Record<string, unknown> | undefined;
+          if (dressReports.length && args.check !== false) {
+            // Numbers an agent without eyes can act on: where the mask landed and what it covers.
+            const { base, overlay } = await overlayParts(s.path, container.id, 400);
+            const rep: any = maskReport(base, overlay);
+            check = {
+              coverage_pct: rep.coverage_pct,
+              bbox: rep.bbox,
+              empty: rep.empty,
+              inside_saturation_pct: rep.inside_mask?.saturation_pct ?? null,
+              inside_warm_minus_cool: rep.inside_mask?.warm_minus_cool ?? null,
+            };
+          }
           return {
             mask_id: container.id,
             sub_mask_ids: subMasks.map((sm) => sm.id),
+            masks_total: (editor().adjustments.masks || []).length,
+            ...(replaced.size ? { replaced: [...replaced] } : {}),
             saved,
             revision: revisionOf(editor().adjustments),
+            ...(dressReports.length ? { dress: dressReports.length === 1 ? dressReports[0] : dressReports, ...(check ? { check } : {}) } : {}),
             ...(missing.length ? { warning: `Segmentation produced no mask for ${missing.length} component(s); inspect with mask_overlay` } : {}),
           };
         }
@@ -928,6 +1298,75 @@ export function useMcpBridge(handlers: McpHandlers) {
           await settle();
           const saved = await persist(s.path);
           return { saved, remaining: (editor().adjustments.masks || []).length, revision: revisionOf(editor().adjustments) };
+        }
+
+        case 'select_dress': {
+          const paths: string[] = args.paths;
+          if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
+          if (paths.length > 60) fail('Too many photos in one call (max 60)');
+          const name: string = args.name || 'Vestido novia';
+          const adjustments = args.adjustments ?? { hsl: { blues: { saturation: -100 }, aquas: { saturation: -60 }, purples: { saturation: -40 } } };
+          const params: Args = {};
+          for (const key of ['prompt', 'region', 'exclude', 'chroma_scale', 'dark_ratio', 'grow', 'feather']) {
+            if (args[key] !== undefined) params[key] = args[key];
+          }
+          const wantSheet = args.preview === true && paths.length <= 24;
+          const results: Args[] = [];
+          const sheet: Array<{ label: string; canvas: HTMLCanvasElement }> = [];
+          for (const p of paths) {
+            const label = relPath(root, p);
+            try {
+              await handle('open_photo', { path: p, root, roots: args.roots });
+              const made: any = await handle('add_mask', {
+                path: p, root, roots: args.roots, name, replace_name: name, adjustments, sub_masks: [{ type: 'ai-dress', params }],
+              });
+              const dress = made.dress ?? {};
+              const ok = dress.found !== false && made.check?.empty !== true;
+              results.push({
+                path: label,
+                ok,
+                mask_id: made.mask_id,
+                masks_total: made.masks_total,
+                coverage_pct: made.check?.coverage_pct ?? null,
+                bbox: made.check?.bbox ?? null,
+                removed_pct: dress.kept_pct !== undefined ? Math.round((100 - dress.kept_pct) * 10) / 10 : null,
+                pieces_dropped: dress.pieces_dropped ?? null,
+                ...(dress.warning || made.warning ? { warning: dress.warning ?? made.warning } : {}),
+                ...(dress.skipped ? { note: dress.skipped } : {}),
+              });
+              if (wantSheet && ok) sheet.push({ label, canvas: (await overlayImage(p, made.mask_id, 360)).canvas });
+            } catch (e) {
+              results.push({ path: label, ok: false, error: e instanceof Error ? e.message : String(e) });
+            }
+          }
+          let jpeg: string | undefined;
+          if (sheet.length) {
+            const cols = Math.min(4, sheet.length);
+            const cell = sheet.length <= 4 ? 360 : 300;
+            const rows = Math.ceil(sheet.length / cols);
+            const { canvas, ctx } = canvasFrom(cols * cell, rows * cell);
+            ctx.fillStyle = '#111';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            sheet.forEach((item, i) => {
+              const k = Math.min(cell / item.canvas.width, cell / item.canvas.height);
+              const w = item.canvas.width * k, h = item.canvas.height * k;
+              const x = (i % cols) * cell + (cell - w) / 2, y = Math.floor(i / cols) * cell + (cell - h) / 2;
+              ctx.drawImage(item.canvas, x, y, w, h);
+              ctx.fillStyle = 'rgba(0,0,0,0.6)';
+              ctx.fillRect(x, y, 46, 16);
+              ctx.fillStyle = '#fff';
+              ctx.font = '12px sans-serif';
+              ctx.fillText(item.label.slice(0, 4), x + 4, y + 12);
+            });
+            jpeg = await canvasJpeg(canvas);
+          }
+          return {
+            photos: paths.length,
+            done: results.filter((r) => r.ok).length,
+            failed: results.filter((r) => !r.ok).length,
+            results,
+            ...(jpeg ? { jpeg } : {}),
+          };
         }
 
         case 'mask_overlay': {

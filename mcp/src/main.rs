@@ -65,6 +65,17 @@ struct Photo {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = flatten_schema)]
+struct ListMasks {
+    /// Image path relative to the first allowed folder (forward slashes), or absolute inside an allowed folder.
+    path: String,
+    /// "full" also returns every brush point; by default each stroke is summarised (tool, size, point count, bounding box).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
 struct Folder {
     /// Folder relative to the work folder; "." is the work folder itself.
     folder: String,
@@ -207,7 +218,8 @@ struct AddMask {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     /// Components combined in order. Each: {type, mode?, invert?, opacity?, params?}.
-    /// type: linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text, ai-face.
+    /// type: linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text, ai-face,
+    /// ai-dress (the wedding dress only: AI silhouette cleaned of skin, hair and other people).
     /// mode: additive (default), subtractive, intersect.
     /// Coordinates are fractions (0-1) of the oriented, uncropped image.
     /// linear params: startX, startY, endX, endY, range. radial params: centerX, centerY,
@@ -215,8 +227,18 @@ struct AddMask {
     /// brush params: lines [{tool: brush|eraser, size (fraction of long edge), feather 0-1,
     /// points [{x, y}]}]. ai-subject params: box {x1, y1, x2, y2}. ai-text params: prompt.
     /// ai-face params: parts among faceSkin, bodySkin, hair, eyebrows, eyeWhites, iris, etc.
-    /// ai-* also accept grow and feather.
+    /// ai-dress params: prompt (default the bride's white wedding dress), region {x1,y1,x2,y2} to
+    /// keep only that box, exclude [{x1,y1,x2,y2}] boxes to drop (a bridesmaid, the groom),
+    /// chroma_scale (above 1 keeps more colour variation). ai-* also accept grow and feather.
+    /// A brush component with mode subtractive is how to cut a face out of an ai-text mask:
+    /// brush edits on an AI component are ignored.
     sub_masks: Value,
+    /// Remove any existing mask with this name in the same step (keeps one mask per photo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_name: Option<String>,
+    /// Remove this mask id in the same step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_mask_id: Option<String>,
     /// Local adjustments applied through the mask (same names as global ones, e.g. temperature,
     /// tint, saturation, exposure, highlights, hsl). Defaults leave the pixels untouched.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +248,35 @@ struct AddMask {
     /// Mask strength 0-100.
     #[serde(skip_serializing_if = "Option::is_none")]
     opacity: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct SelectDress {
+    /// Photos to process, one after another (max 60). Each is opened, masked and checked.
+    paths: Vec<String>,
+    /// Mask name; an existing mask with the same name is replaced, so reruns never duplicate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Local adjustments for the mask. Default removes the blue cast: hsl blues -100, aquas -60, purples -40.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjustments: Option<Value>,
+    /// Segmentation prompt. Default "white wedding dress of the bride"; fallbacks are tried when it finds nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    /// Keep only this box {x1,y1,x2,y2} (fractions of the oriented, uncropped image) for every photo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<Value>,
+    /// Boxes [{x1,y1,x2,y2}] to drop for every photo (a bridesmaid, the groom's shirt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclude: Option<Value>,
+    /// Above 1 keeps more colour variation inside the dress; below 1 cuts harder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chroma_scale: Option<f64>,
+    /// Also return one contact sheet of the masks (red overlay) for up to 24 photos.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -612,13 +663,17 @@ impl Editor {
     async fn preview_photo(&self, Parameters(p): Parameters<Preview>) -> CallToolResult {
         self.run("preview", p).await
     }
-    #[tool(description = "List the local masks of the active photo with components, parameters (AI bitmaps omitted) and non-default adjustments.")]
-    async fn list_masks(&self, Parameters(p): Parameters<Photo>) -> CallToolResult {
+    #[tool(description = "List the local masks of the active photo with components, parameters (AI bitmaps omitted) and non-default adjustments. Brush strokes are summarised (tool, size, point count, bounding box in image pixels); pass detail=full for every point.")]
+    async fn list_masks(&self, Parameters(p): Parameters<ListMasks>) -> CallToolResult {
         self.run("list_masks", p).await
     }
-    #[tool(description = "Create a local mask (geometric, brush or AI segmentation) with optional local adjustments on the active photo. AI components run RapidRAW's segmentation and report when no mask was produced. Always inspect the result with mask_overlay.")]
+    #[tool(description = "Create a local mask (geometric, brush or AI segmentation) with optional local adjustments on the active photo. AI components run RapidRAW's segmentation and report when no mask was produced. Always inspect the result with mask_overlay. For a wedding dress use the ai-dress component (or select_dress for many photos): it cleans the AI silhouette so only the dress stays.")]
     async fn add_mask(&self, Parameters(p): Parameters<AddMask>) -> CallToolResult {
         self.run("add_mask", p).await
+    }
+    #[tool(description = "Select the bride's wedding dress in many photos in one call and apply local adjustments only there (default: remove the blue cast). Per photo it opens the image, asks the AI for the dress and cleans the result with the photo's own pixels, so the bride's face, hair and skin, bridesmaids, the groom and stray bits are dropped and only the dress stays. An existing mask with the same name is replaced, so reruns never duplicate it. Returns one compact row per photo (coverage, bbox, how much was removed, warnings) and, with preview, a contact sheet. Photos without a bride come back not ok; leave them alone. If a row looks wrong, rerun that photo with region or exclude boxes.")]
+    async fn select_dress(&self, Parameters(p): Parameters<SelectDress>) -> CallToolResult {
+        self.run("select_dress", p).await
     }
     #[tool(description = "Edit a mask: its local adjustments, name, strength, invert, visibility, or its components (change mode, add brush/eraser strokes to refine, adjust geometry).")]
     async fn update_mask(&self, Parameters(p): Parameters<UpdateMask>) -> CallToolResult {
@@ -682,7 +737,15 @@ impl ServerHandler for Editor {
              preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
              undo if worse, export_photos when done. Never edit without checking the result. \
              If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
-             and the analysis block that every preview carries.",
+             and the analysis block that every preview carries. \
+             Selecting a subject, learned the hard way: (1) Brush strokes placed by eye give scalloped edges and gaps; use them only to cut or touch up. \
+             (2) An AI mask (ai-text) follows the real outline but often takes more than asked: the face and hair, arms, other people's clothes. \
+             (3) Brush edits (add_lines) on an AI component do nothing; to cut something out, add a brush component with mode subtractive inside the same add_mask. \
+             (4) For a wedding dress call select_dress (many photos) or add_mask with the ai-dress component: it cleans the AI result with the photo's own colours and leaves only the dress. \
+             (5) Never delete a person's own mask before the replacement is checked; use replace_name so there is one mask per photo. \
+             (6) Check numbers first (coverage_pct, bbox, removed_pct, masks_total), then look at mask_overlay or the contact sheet only where a row looks off. \
+             (7) Photos that show no bride (groom with friends, details) come back not ok: leave them untouched. \
+             (8) Photos can be cropped; masks always use the uncropped, oriented image, so a cropped preview shows different coordinates than the ones to send.",
         )
     }
 }

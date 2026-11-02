@@ -68,7 +68,48 @@ shadows/highlights, saturation, warm/cool balance, 3x3 luminance map) and `analy
 same without an image, optionally for a region or **inside vs outside a mask** (coverage, bounding box,
 centroid). `mask_overlay` also includes those mask statistics. A vision model gets the picture *and* the numbers.
 
-## Tools (35)
+## Selecting a subject (the wedding dress): what we learned
+
+Tried on 84 photos of a real wedding session, in this order, and what each taught:
+
+| Method | Result |
+|---|---|
+| Brush strokes placed by eye | Scalloped edges, gaps in the skirt, strokes that spill onto the groom's blue suit. Fine for touching up, wrong for the outline. |
+| `ai-text` ("white wedding dress of the bride") | Follows the real outline. But it often takes more than the dress: the bride's face and hair, arms, a bridesmaid's gown, the groom's shirt. |
+| `ai-text` + subtractive `brush` | Clean when the extra piece is one known spot (the head). Brush edits (`add_lines`) on an AI component are ignored, so the cut must be a second component of the same mask. |
+| **`ai-dress` / `select_dress`** | The AI outline cleaned automatically with the photo's own pixels. This is the method to use. |
+
+How `ai-dress` cleans the silhouette (all in the editor, on the AI bitmap, at 800 px working size):
+
+1. The dress colour is read from the calm, lit half of the silhouette, then re-read from its biggest piece.
+2. Pixels are dropped when they are skin (judged by their own hue, so light that is warm on one side of the
+   dress does not matter), dark (hair), strong colour outliers, or inside a box you excluded or outside a
+   `region` you set. Lighting that changes across the dress is tolerated on purpose.
+3. Thin bridges (hands and arms touching a bridesmaid) and hair strands are cut. The biggest piece is the
+   dress; other pieces are kept only when they are small and next to it (bodice above the bouquet, lace on
+   the train). A big separate piece is somebody else's gown and is dropped.
+4. The result is multiplied into the AI bitmap at its original size, so the edge stays as sharp as the AI's.
+5. The reply says what was removed (`removed_by_*_pct`, `pieces_dropped`) and where the mask landed
+   (`check.coverage_pct`, `check.bbox`). A mask that still holds somebody else shows as a bbox that is too wide:
+   rerun that photo with `exclude`.
+
+Rules for agents:
+
+- Use `select_dress` with a list of photos instead of one `open_photo` + `add_mask` + `mask_overlay` per photo.
+  It returns one row per photo (`coverage_pct`, `bbox`, `removed_pct`, `masks_total`, warnings); ask for
+  `preview: true` only to see a contact sheet of the red overlays, then look closer at the rows that look off.
+- Photos without a bride (groom with friends, details of hands) come back `ok: false`. Leave them alone.
+- If a bridesmaid or the groom is still inside, rerun just that photo with `exclude: [{x1,y1,x2,y2}]`, or
+  `region` to keep only the bride's side. `chroma_scale` above 1 keeps more colour variation inside the dress.
+- Re-running replaces the mask with the same name (`replace_name`), so there is never a duplicate. Do not
+  rely on `delete_mask` right after `open_photo` of a photo edited earlier in the session: the editor can
+  report a stale mask count. Check `masks_total` in the reply instead.
+- Never delete the owner's own mask before the replacement is checked, and keep a backup of the sidecars
+  (`.rrdata`) before bulk edits.
+- Masks use the oriented, **uncropped** image. A cropped photo's preview shows different coordinates.
+- `list_masks` summarises brush strokes (tool, size, point count, bounding box); `detail: "full"` returns every point.
+
+## Tools (36)
 
 Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
 `get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
@@ -77,13 +118,14 @@ Develop: `describe_adjustments`, `get_adjustments`, `set_adjustments`, `reset_ad
 `redo`, `transform_photo` (rotate/flip/straighten/crop), `auto_adjust`, `list_presets`, `apply_preset`.
 Seeing: `preview_photo` (after/before/side_by_side, zoomed region), `analyze_photo`.
 Masks: `list_masks`, `add_mask` (linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text,
-ai-face), `update_mask`, `delete_mask`, `mask_overlay`.
+ai-face, ai-dress), `select_dress` (the dress in many photos at once), `update_mask`, `delete_mask`,
+`mask_overlay`.
 Output: `export_photos`, `cancel_export`.
 
 ## Checks
 
 ```powershell
-python smoke.py            # handshake, 35 tools, disconnected error path
+python smoke.py            # handshake, 36 tools, disconnected error path
 python smoke.py --live     # full integrated suite against the running editor
 python stress.py raw-copias  # 4 parallel clients, no crossed responses
 python client.py <tool> '<json>'   # one-off call; SAVE_IMAGE=out.jpg keeps the returned image

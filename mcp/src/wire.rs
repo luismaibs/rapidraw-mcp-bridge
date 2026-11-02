@@ -12,13 +12,13 @@ pub const OPS: &[&str] = &[
     "paste_adjustments", "set_view", "get_adjustments", "set_adjustments", "reset_adjustments",
     "undo", "redo", "preview", "list_masks", "add_mask", "update_mask", "delete_mask",
     "mask_overlay", "export", "cancel_export", "analyze", "transform", "auto_adjust", "set_tags",
-    "list_presets", "apply_preset", "describe_adjustments", "list_folders",
+    "list_presets", "apply_preset", "describe_adjustments", "list_folders", "select_dress",
 ];
 
 /// Seconds the editor may take for an operation. Long operations get a larger budget.
 pub fn op_timeout(op: &str) -> u64 {
     match op {
-        "export" => 600,
+        "export" | "select_dress" => 900,
         "add_mask" | "update_mask" => 180,
         "preview" | "mask_overlay" | "analyze" => 90,
         "auto_adjust" | "apply_preset" => 90,
