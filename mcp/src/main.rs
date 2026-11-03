@@ -812,7 +812,7 @@ impl Editor {
         match self.exchange_once("status", json!({})).await {
             Err(again) if again.contains("[ui_not_responding]") => {
                 bridge_log::server("the editor lost its GPU and no longer answers: restarting it");
-                self.report.note("el editor perdio la GPU y dejo de responder: el servidor lo reinicio solo");
+                self.report.note("the editor lost its GPU and stopped answering: the server restarted it by itself");
                 match self.restart().await {
                     Ok(_) => Err("[editor_restarted] The editor had lost its GPU and stopped answering, so it was restarted. Photos and edits are saved; jobs that were running are gone. Check what finished (list_photos or get_photo) and repeat the rest.".into()),
                     Err(e) => Err(format!("{message} (the automatic restart failed: {e})")),

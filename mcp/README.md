@@ -82,10 +82,10 @@ Every agent session that uses the MCP leaves a report in `%APPDATA%\RapidRAW-MCP
 `<UTC date>-<UTC time>_pid<server pid>.md`. The server writes it after every call (so it is complete even if the
 agent just closes; a connection that never calls a tool leaves none), and it holds:
 
-- the verdict (`CORRECTA`, `CON AVISOS` or `CON FALLOS`), the start time (UTC), the agent that connected and the
+- the verdict (`CLEAN`, `WITH WARNINGS` or `WITH FAILURES`), the start time (UTC), the agent that connected and the
   server version;
-- **Que hay que corregir**: each failed call (`FALLO`) and each call that succeeded but did not do everything
-  (`AVISO`: photos with `ok: false`, `saved: false`, warnings, a failed or cancelled job), with the `[code]` of the
+- **What needs attention**: each failed call (`FAIL`) and each call that succeeded but did not do everything
+  (`WARN`: photos with `ok: false`, `saved: false`, warnings, a failed or cancelled job), with the `[code]` of the
   error and what to try; plus automatic observations (an automatic editor restart, bulk tools used without
   `plan_task`, calls over 45 s);
 - a table per operation (calls, ok, warnings, failures, total time, slowest) and the call log, with the same 8
@@ -93,7 +93,7 @@ agent just closes; a connection that never calls a tool leaves none), and it hol
   and last ones and every problem are kept.
 
 Only names, timings and error text go in: no images or file contents. To review how the MCP has been doing, open
-the latest reports (or search them for `FALLO`).
+the latest reports (or search them for `FAIL`).
 
 ## For agents that cannot see images
 

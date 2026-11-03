@@ -28,8 +28,8 @@ impl Verdict {
     fn label(self) -> &'static str {
         match self {
             Verdict::Ok => "OK",
-            Verdict::Warn => "AVISO",
-            Verdict::Fail => "FALLO",
+            Verdict::Warn => "WARN",
+            Verdict::Fail => "FAIL",
         }
     }
 }
@@ -84,21 +84,21 @@ fn code_of(message: &str) -> Option<&str> {
 /// What to try for an error code: the same advice the README gives, so the report is useful on its own.
 fn hint(code: &str) -> &'static str {
     match code {
-        "editor_not_open" => "Abrir MCP RapidRAW (acceso directo del Escritorio) y repetir. Con --doctor se ve si esta instalado.",
-        "editor_not_installed" => "Falta MCP RapidRAW.exe junto al servidor: ejecutar mcp/install.ps1 o abrir el build a mano.",
-        "stock_rapidraw_open" => "El RapidRAW normal esta abierto y no tiene puente: cerrarlo; MCP RapidRAW se abre solo.",
-        "bridge_not_started" => "El editor abrio pero el puente no subio: revisar que haya carpetas en config.json (setup.ps1) y bridge.log.",
-        "editor_without_bridge" => "El editor esta abierto sin puente (se abrio antes de que pudiera arrancarlo, o es un build viejo). No se toco para no interrumpir la sesion: cerrar y abrir MCP RapidRAW cuando convenga; el puente arranca solo y bridge.log dice por que no arranco.",
-        "ui_not_ready" => "La ventana aun carga: esperar unos segundos y repetir.",
-        "ui_not_responding" => "La ventana esta congelada (suele ser memoria de GPU): usar restart_editor y revisar bridge.log.",
-        "ui_reloaded" => "La ventana se recargo durante la llamada: comprobar con get_photo/list_photos que termino y repetir lo que falte.",
-        "version_mismatch" => "Servidor y editor son de versiones distintas: reinstalar con install.ps1 o copiar ambos exe del mismo build.",
-        "unknown_job" => "El trabajo ya no existe (se guardan 1 h, los ultimos 12) o el editor se reinicio.",
-        "bridge_connection" => "Se corto la conexion con el editor: la operacion pudo terminar; mirar status antes de repetir.",
-        "server_timeout" => "El editor no contesto en 300 s: la operacion pudo terminar; mirar status y bridge.log.",
-        "editor_restarted" => "El servidor reinicio el editor por perder la GPU: lo guardado esta a salvo; repetir lo que no termino.",
-        "restart_failed" => "No se pudo reiniciar el editor: cerrarlo desde el Administrador de tareas y abrir MCP RapidRAW.",
-        "mask_not_created" => "No se creo la mascara y la foto conserva la anterior: ver la causa en el mensaje; reintentar con region/exclude o un prompt distinto.",
+        "editor_not_open" => "Open MCP RapidRAW (the Desktop shortcut) and try again. --doctor shows whether it is installed.",
+        "editor_not_installed" => "MCP RapidRAW.exe is missing next to the server: run scripts/install.ps1 or open the build by hand.",
+        "stock_rapidraw_open" => "The regular RapidRAW is open and has no bridge: close it; MCP RapidRAW opens by itself.",
+        "bridge_not_started" => "The editor opened but its bridge did not come up: check that config.json lists folders (setup.ps1) and read bridge.log.",
+        "editor_without_bridge" => "The editor is open without the bridge (it was opened before the bridge could start, or it is an old build). It was left alone so the session is not interrupted: close and reopen MCP RapidRAW when convenient; the bridge starts by itself and bridge.log says why it did not.",
+        "ui_not_ready" => "The window is still loading: wait a few seconds and try again.",
+        "ui_not_responding" => "The window is frozen (usually GPU memory): use restart_editor and read bridge.log.",
+        "ui_reloaded" => "The window reloaded during the call: check with get_photo/list_photos that it finished and repeat what is missing.",
+        "version_mismatch" => "Server and editor are different versions: reinstall with install.ps1 or copy both executables from the same build.",
+        "unknown_job" => "The job no longer exists (they are kept for 1 h, the last 12) or the editor restarted.",
+        "bridge_connection" => "The connection to the editor was lost: the operation may have finished; check status before repeating.",
+        "server_timeout" => "The editor did not answer in 300 s: the operation may have finished; check status and bridge.log.",
+        "editor_restarted" => "The server restarted the editor after it lost the GPU: what was saved is safe; repeat what did not finish.",
+        "restart_failed" => "The editor could not be restarted: close it from Task Manager and open MCP RapidRAW.",
+        "mask_not_created" => "The mask was not created and the photo keeps the previous one: see the cause in the message; retry with region/exclude or a different prompt.",
         _ => "",
     }
 }
@@ -116,9 +116,9 @@ pub fn assess_reply(reply: &Value) -> (Verdict, String) {
     };
     if let Some(state) = reply["state"].as_str() {
         match state {
-            "failed" => bump(Verdict::Fail, format!("trabajo fallido: {}", reply["error"].as_str().unwrap_or("sin detalle")), &mut found, &mut verdict),
-            "cancelled" => bump(Verdict::Warn, "trabajo cancelado".into(), &mut found, &mut verdict),
-            "running" | "queued" | "cancelling" => found.push(format!("trabajo {} ({state})", reply["job"].as_str().unwrap_or("?"))),
+            "failed" => bump(Verdict::Fail, format!("job failed: {}", reply["error"].as_str().unwrap_or("no detail")), &mut found, &mut verdict),
+            "cancelled" => bump(Verdict::Warn, "job cancelled".into(), &mut found, &mut verdict),
+            "running" | "queued" | "cancelling" => found.push(format!("job {} ({state})", reply["job"].as_str().unwrap_or("?"))),
             _ => {}
         }
     }
@@ -128,7 +128,7 @@ pub fn assess_reply(reply: &Value) -> (Verdict, String) {
     }
     if reply["saved"] == Value::Bool(false) {
         let why = reply["save_problem"].as_str().unwrap_or("saved=false");
-        bump(Verdict::Warn, format!("no se guardo: {why}"), &mut found, &mut verdict);
+        bump(Verdict::Warn, format!("not saved: {why}"), &mut found, &mut verdict);
     }
     let failed = match &reply["failed"] {
         Value::Number(n) => n.as_u64().unwrap_or(0) as usize,
@@ -137,24 +137,24 @@ pub fn assess_reply(reply: &Value) -> (Verdict, String) {
     };
     if failed > 0 {
         let total = reply["photos"].as_u64().or_else(|| reply["count"].as_u64());
-        let of = total.map(|t| format!(" de {t}")).unwrap_or_default();
-        bump(Verdict::Warn, format!("{failed}{of} fotos con fallo"), &mut found, &mut verdict);
+        let of = total.map(|t| format!(" of {t}")).unwrap_or_default();
+        bump(Verdict::Warn, format!("{failed}{of} photos failed"), &mut found, &mut verdict);
     }
     for key in ["results", "files", "rows", "photos"] {
         if let Some(rows) = reply[key].as_array() {
             let bad: Vec<&Value> = rows.iter().filter(|r| r["ok"] == Value::Bool(false)).collect();
             if !bad.is_empty() && failed == 0 {
                 let first = bad[0]["error"].as_str().or_else(|| bad[0]["reason"].as_str()).unwrap_or("");
-                bump(Verdict::Warn, format!("{} de {} fotos con ok=false ({first})", bad.len(), rows.len()), &mut found, &mut verdict);
+                bump(Verdict::Warn, format!("{} of {} photos with ok=false ({first})", bad.len(), rows.len()), &mut found, &mut verdict);
             }
         }
     }
     for key in ["warning", "warnings"] {
         match &reply[key] {
-            Value::String(s) if !s.is_empty() => bump(Verdict::Warn, format!("aviso: {s}"), &mut found, &mut verdict),
+            Value::String(s) if !s.is_empty() => bump(Verdict::Warn, format!("warning: {s}"), &mut found, &mut verdict),
             Value::Array(a) if !a.is_empty() => {
                 let first = a[0].as_str().map(str::to_owned).unwrap_or_else(|| a[0].to_string());
-                bump(Verdict::Warn, format!("{} avisos, el primero: {first}", a.len()), &mut found, &mut verdict);
+                bump(Verdict::Warn, format!("{} warnings, the first: {first}", a.len()), &mut found, &mut verdict);
             }
             _ => {}
         }
@@ -197,8 +197,8 @@ impl Report {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            if BULK.contains(&op) && !inner.planned && !inner.notes.iter().any(|n| n.contains(&format!("`{op}` sin plan"))) {
-                let line = format!("{} `{op}` sin plan_task previo en esta sesion (operacion masiva o dificil de deshacer)", crate::bridge_log::stamp());
+            if BULK.contains(&op) && !inner.planned && !inner.notes.iter().any(|n| n.contains(&format!("`{op}` without a previous plan_task"))) {
+                let line = format!("{} `{op}` without a previous plan_task in this session (bulk or hard-to-undo operation)", crate::bridge_log::stamp());
                 inner.notes.push(line);
             }
             inner.entries.push(Entry {
@@ -281,37 +281,37 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
         }
     }
     let verdict = if inner.entries.is_empty() {
-        "Sin llamadas todavia".to_string()
+        "No calls yet".to_string()
     } else if fail > 0 {
-        format!("CON FALLOS: {fail} fallo(s), {warn} aviso(s), {ok} correctas")
+        format!("WITH FAILURES: {fail} failure(s), {warn} warning(s), {ok} successful")
     } else if warn > 0 {
-        format!("CON AVISOS: {warn} aviso(s), {ok} correctas, ningun fallo")
+        format!("WITH WARNINGS: {warn} warning(s), {ok} successful, no failures")
     } else {
-        format!("CORRECTA: {ok} llamadas, ningun fallo ni aviso")
+        format!("CLEAN: {ok} calls, no failures or warnings")
     };
     let mut out = String::new();
-    out.push_str("# Reporte de uso del MCP RapidRAW\n\n");
-    out.push_str(&format!("- **Resultado:** {verdict}\n"));
-    out.push_str(&format!("- **Inicio (UTC):** {started}\n"));
-    out.push_str(&format!("- **Duracion de la sesion:** {} s\n", uptime.as_secs()));
-    let client = if inner.client.is_empty() { "desconocido" } else { &inner.client };
-    out.push_str(&format!("- **Agente (cliente MCP):** {client}\n"));
+    out.push_str("# MCP RapidRAW usage report\n\n");
+    out.push_str(&format!("- **Result:** {verdict}\n"));
+    out.push_str(&format!("- **Started (UTC):** {started}\n"));
+    out.push_str(&format!("- **Session length:** {} s\n", uptime.as_secs()));
+    let client = if inner.client.is_empty() { "unknown" } else { &inner.client };
+    out.push_str(&format!("- **Agent (MCP client):** {client}\n"));
     out.push_str(&format!(
-        "- **Servidor:** rapidraw-mcp {} (PID {}, protocolo {})\n",
+        "- **Server:** rapidraw-mcp {} (PID {}, protocol {})\n",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         crate::wire::PROTOCOL
     ));
-    out.push_str("- Se reescribe despues de cada llamada. Los detalles tecnicos estan en `bridge.log` con el mismo id de llamada.\n\n");
+    out.push_str("- Rewritten after every call. Technical details are in `bridge.log` under the same call id.\n\n");
 
-    out.push_str("## Que hay que corregir\n\n");
+    out.push_str("## What needs attention\n\n");
     let problems: Vec<&Entry> = inner.entries.iter().filter(|e| e.verdict != Verdict::Ok).collect();
     if problems.is_empty() && inner.notes.is_empty() {
-        out.push_str("Nada: todas las llamadas terminaron bien.\n\n");
+        out.push_str("Nothing: every call finished well.\n\n");
     }
     for (i, e) in problems.iter().enumerate() {
         out.push_str(&format!(
-            "{}. **{}** `{}` a las {} (llamada `{}`, {} ms): {}\n",
+            "{}. **{}** `{}` at {} (call `{}`, {} ms): {}\n",
             i + 1,
             e.verdict.label(),
             e.op,
@@ -323,7 +323,7 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
         if let Some(code) = code_of(&e.detail) {
             let advice = hint(code);
             if !advice.is_empty() {
-                out.push_str(&format!("   - Que probar: {advice}\n"));
+                out.push_str(&format!("   - What to try: {advice}\n"));
             }
         }
     }
@@ -331,7 +331,7 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
         out.push('\n');
     }
     if !inner.notes.is_empty() {
-        out.push_str("### Observaciones automaticas\n\n");
+        out.push_str("### Automatic observations\n\n");
         for n in &inner.notes {
             out.push_str(&format!("- {n}\n"));
         }
@@ -339,15 +339,15 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
     }
     let slow: Vec<&Entry> = inner.entries.iter().filter(|e| e.ms > u128::from(SLOW_S) * 1000).collect();
     if !slow.is_empty() {
-        out.push_str(&format!("### Llamadas de mas de {SLOW_S} s\n\n"));
+        out.push_str(&format!("### Calls longer than {SLOW_S} s\n\n"));
         for e in slow {
-            out.push_str(&format!("- `{}` {} ms (llamada `{}`)\n", e.op, e.ms, e.call));
+            out.push_str(&format!("- `{}` {} ms (call `{}`)\n", e.op, e.ms, e.call));
         }
         out.push('\n');
     }
 
-    out.push_str("## Resumen por operacion\n\n");
-    out.push_str("| Operacion | Llamadas | OK | Avisos | Fallos | Tiempo total (s) | La mas lenta (ms) |\n|---|---|---|---|---|---|---|\n");
+    out.push_str("## Summary by operation\n\n");
+    out.push_str("| Operation | Calls | OK | Warnings | Failures | Total time (s) | Slowest (ms) |\n|---|---|---|---|---|---|---|\n");
     for (op, t) in &by_op {
         out.push_str(&format!(
             "| `{op}` | {} | {} | {} | {} | {:.1} | {} |\n",
@@ -360,7 +360,7 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
         ));
     }
 
-    out.push_str("\n## Registro de llamadas\n\n");
+    out.push_str("\n## Call log\n\n");
     let total = inner.entries.len();
     // Past the cap, every problem is kept and the plain successes in the middle are the ones left out.
     let keep: Vec<&Entry> = if total > MAX_ROWS {
@@ -376,9 +376,9 @@ fn render(started: &str, uptime: Duration, inner: &Inner) -> String {
         inner.entries.iter().collect()
     };
     if keep.len() < total {
-        out.push_str(&format!("Se muestran {} de {total} llamadas (todas las que fallaron o avisaron, y las primeras y ultimas).\n\n", keep.len()));
+        out.push_str(&format!("Showing {} of {total} calls (every call that failed or warned, plus the first and the last).\n\n", keep.len()));
     }
-    out.push_str("| Hora (UTC) | Operacion | Llamada | ms | Resultado | Detalle |\n|---|---|---|---|---|---|\n");
+    out.push_str("| Time (UTC) | Operation | Call | ms | Result | Detail |\n|---|---|---|---|---|---|\n");
     for e in keep {
         out.push_str(&format!(
             "| {} | `{}` | `{}` | {} | {} | {} |\n",
@@ -413,14 +413,14 @@ mod tests {
     fn per_photo_failures_are_warnings() {
         let (v, d) = assess_reply(&json!({"photos": 3, "failed": 1, "results": [{"ok": true}, {"ok": false, "error": "no bride"}]}));
         assert_eq!(v, Verdict::Warn);
-        assert!(d.contains("1 de 3 fotos con fallo"), "{d}");
+        assert!(d.contains("1 of 3 photos failed"), "{d}");
     }
 
     #[test]
     fn rows_without_a_failed_count_are_still_noticed() {
         let (v, d) = assess_reply(&json!({"files": [{"ok": true}, {"ok": false, "error": "disk"}]}));
         assert_eq!(v, Verdict::Warn);
-        assert!(d.contains("1 de 2") && d.contains("disk"), "{d}");
+        assert!(d.contains("1 of 2") && d.contains("disk"), "{d}");
     }
 
     #[test]
@@ -453,11 +453,11 @@ mod tests {
         r.call("select_dress", "bbbb2222", Duration::from_millis(61_000), Err("[ui_not_responding] frozen"));
         r.call("add_mask", "cccc3333", Duration::from_millis(900), Ok(&json!({"failed": 2, "photos": 5})));
         let text = render(&r.started, Duration::from_secs(3), &r.inner.lock().unwrap());
-        assert!(text.contains("CON FALLOS: 1 fallo(s), 1 aviso(s), 1 correctas"), "{text}");
+        assert!(text.contains("WITH FAILURES: 1 failure(s), 1 warning(s), 1 successful"), "{text}");
         assert!(text.contains("restart_editor"), "advice for the code is missing:\n{text}");
-        assert!(text.contains("sin plan_task"), "bulk call without a plan is not noted");
+        assert!(text.contains("without a previous plan_task"), "bulk call without a plan is not noted");
         assert!(text.contains("| `select_dress` | 1 | 0 | 0 | 1 |"));
-        assert!(text.contains("Llamadas de mas de 45 s"));
+        assert!(text.contains("Calls longer than 45 s"));
     }
 
     #[test]
@@ -466,9 +466,9 @@ mod tests {
         r.planned();
         r.call("export", "dddd4444", Duration::from_millis(10), Ok(&json!({"files": []})));
         let text = render(&r.started, Duration::from_secs(1), &r.inner.lock().unwrap());
-        assert!(text.contains("CORRECTA"), "{text}");
-        assert!(text.contains("Nada: todas las llamadas terminaron bien."));
-        assert!(!text.contains("sin plan_task"));
+        assert!(text.contains("CLEAN"), "{text}");
+        assert!(text.contains("Nothing: every call finished well."));
+        assert!(!text.contains("without a previous plan_task"));
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
         }
         let text = render(&r.started, Duration::from_secs(1), &r.inner.lock().unwrap());
         assert!(text.contains("00000500"), "the failing call was dropped");
-        assert!(text.contains("Se muestran"));
+        assert!(text.contains("Showing"));
         assert!(text.len() < 200_000);
     }
 }

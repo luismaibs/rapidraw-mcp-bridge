@@ -65,6 +65,8 @@ const norm = (p: string) => p.replace(/\//g, '\\').toLowerCase();
 const MAX_PAGE = 500;
 const MAX_REPLY_BASE64 = 2_900_000;
 const FORBIDDEN_PATCH_KEYS = new Set(['masks', 'aiPatches']);
+// Default mask names of earlier versions: a rerun still replaces masks made under the old name.
+const LEGACY_MASK_NAMES: Record<string, string> = { 'Wedding dress': 'Vestido novia', 'Light skin': 'Pieles claras' };
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -1914,7 +1916,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           // Replacing in the same step keeps one dress mask per photo even if the editor state is stale.
           const replaced = new Set<string>(typeof args.replace_mask_id === 'string' ? [args.replace_mask_id] : []);
           if (typeof args.replace_name === 'string') {
-            for (const m of editor().adjustments.masks || []) if (m.name === args.replace_name) replaced.add(m.id);
+            const names = [args.replace_name, LEGACY_MASK_NAMES[args.replace_name]];
+            for (const m of editor().adjustments.masks || []) if (names.includes(m.name)) replaced.add(m.id);
           }
           // A failed AI step must not cost the photo its good mask: with AI components the old mask stays until the new one has data.
           const deferRemoval = generators.length > 0 && replaced.size > 0;
@@ -2044,7 +2047,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           const paths: string[] = args.paths;
           if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
           if (paths.length > 60) fail('Too many photos in one call (max 60)');
-          const name: string = args.name || 'Vestido novia';
+          const name: string = args.name || 'Wedding dress';
           const adjustments = args.adjustments ?? { hsl: { blues: { saturation: -100 }, aquas: { saturation: -60 }, purples: { saturation: -40 } } };
           const params: Args = {};
           for (const key of ['prompt', 'region', 'exclude', 'chroma_scale', 'dark_ratio', 'grow', 'feather']) {
@@ -2321,7 +2324,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           const paths: string[] = args.paths;
           if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
           if (paths.length > 60) fail('Too many photos in one call (max 60)');
-          const name: string = args.name || 'Pieles claras';
+          const name: string = args.name || 'Light skin';
           const target: number = typeof args.target_luminance === 'number' ? args.target_luminance : 135;
           const parts: string[] = Array.isArray(args.parts) ? args.parts : ['faceSkin', 'bodySkin'];
           const start: Args = { exposure: 0.3, shadows: 12, highlights: -10, clarity: -8, ...(args.adjustments ?? {}) };
