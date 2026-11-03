@@ -22,7 +22,7 @@ import { FACE_PARTS, Mask, SubMask } from '../components/panel/right/Masks';
 import { computeSortedLibrary } from './useSortedLibrary';
 import { debouncedSave, debouncedSetHistory, getOriginalAdjustments, useEditorActions, withRotation } from './useEditorActions';
 import { calculateCenteredCrop } from '../utils/cropUtils';
-import { aiFailures, useAiMasking } from './useAiMasking';
+import { aiFailures, getTransformAdjustments, useAiMasking } from './useAiMasking';
 
 export interface McpHandlers {
   handleImageSelect: (path: string, openInEditor?: boolean) => Promise<void> | void;
@@ -569,6 +569,128 @@ const lumaGrid = (canvas: HTMLCanvasElement) => {
   return rows;
 };
 
+// Photo quality measurement (assess_photos). Sharpness is the mean squared Laplacian of the luminance of
+// a 1200 px frame: the more fine detail, the higher. The values only compare photos measured the same way.
+const ASSESS_SIDE = 1200;
+const FACE_REGION_PARTS = ['faceSkin', 'eyebrows', 'eyeWhites', 'iris', 'lips', 'teeth', 'nose'];
+
+type AssessRow = {
+  path: string;
+  ok: boolean;
+  error?: string;
+  note?: string;
+  faces?: number;
+  face_area_pct?: number | null;
+  sharp_face?: number | null;
+  face_vs_frame?: number | null;
+  noise_floor?: number;
+  sharp_region?: number;
+  sharp_global?: number;
+  luma_mean?: number;
+  clipped_shadows_pct?: number;
+  clipped_highlights_pct?: number;
+  reference?: number;
+  z?: number;
+  quality?: number;
+  stars?: number;
+  suspect_blurry?: boolean;
+  noisy?: boolean;
+  reason?: string;
+};
+
+const lumaPlane = (rgba: Uint8ClampedArray, pixels: number) => {
+  const out = new Float32Array(pixels);
+  for (let i = 0; i < pixels; i++) out[i] = 0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2];
+  return out;
+};
+
+// Energy over a region, or only over the pixels set in `keep`.
+const laplacianEnergy = (luma: Float32Array, W: number, H: number, keep: Uint8Array | null, x0 = 0, y0 = 0, x1 = W, y1 = H) => {
+  let sum = 0;
+  let count = 0;
+  for (let y = Math.max(1, y0); y < Math.min(H - 1, y1); y++) {
+    for (let x = Math.max(1, x0); x < Math.min(W - 1, x1); x++) {
+      const i = y * W + x;
+      if (keep && !keep[i]) continue;
+      const l = 4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - W] - luma[i + W];
+      sum += l * l;
+      count++;
+    }
+  }
+  return { energy: count ? sum / count : 0, count };
+};
+
+// Energy of each tile of a 6x6 grid, ascending. The flattest tiles show how much of the energy is noise; the
+// sharpest ones show the detail of the subject.
+const tileEnergies = (luma: Float32Array, W: number, H: number) => {
+  const G = 6;
+  const energies: number[] = [];
+  for (let gy = 0; gy < G; gy++) {
+    for (let gx = 0; gx < G; gx++) {
+      const { energy, count } = laplacianEnergy(luma, W, H, null, Math.floor((gx * W) / G), Math.floor((gy * H) / G), Math.floor(((gx + 1) * W) / G), Math.floor(((gy + 1) * H) / G));
+      if (count > 0) energies.push(energy);
+    }
+  }
+  return energies.sort((a, b) => a - b);
+};
+
+// Sharpness of each face in a face mask (white = face), largest first. The mask is shrunk a few pixels so the
+// border against the background does not pass for detail.
+const faceSharpness = (gray: Uint8Array, luma: Float32Array, W: number, H: number) => {
+  let bin = new Uint8Array(W * H);
+  for (let i = 0; i < bin.length; i++) if (gray[i] > 127) bin[i] = 1;
+  for (let k = 0; k < 3; k++) bin = morph3(bin, W, H, false);
+  const { labels, areas, count } = labelComponents(bin, W, H);
+  const faces: Array<{ area_pct: number; sharp: number }> = [];
+  for (let c = 1; c <= count; c++) {
+    if (areas[c] < W * H * 0.0015) continue;
+    const keep = new Uint8Array(W * H);
+    for (let i = 0; i < keep.length; i++) if (labels[i] === c) keep[i] = 1;
+    faces.push({ area_pct: Math.round((areas[c] / (W * H)) * 1000) / 10, sharp: laplacianEnergy(luma, W, H, keep).energy });
+  }
+  return faces.sort((a, b) => b.area_pct - a.area_pct);
+};
+
+const quantileOf = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0);
+const round1 = (v: number) => Math.round(v * 10) / 10;
+
+// Rank a set of measured photos. Sharpness decides most of the score; exposure and overall detail the rest.
+// A photo is a blur suspect when its reference sharpness (main face, else sharpest region) is far below the set's.
+const rankAssessments = (rows: AssessRow[]) => {
+  const ok = rows.filter((r) => r.ok);
+  for (const r of ok) r.reference = r.sharp_face ?? r.sharp_region ?? 0;
+  const logs = ok.map((r) => Math.log1p(r.reference!));
+  const median = quantileOf([...logs].sort((a, b) => a - b), 0.5);
+  const spread = quantileOf(logs.map((v) => Math.abs(v - median)).sort((a, b) => a - b), 0.5) * 1.4826 || 0.1;
+  const globals = ok.map((r) => r.sharp_global ?? 0);
+  const below = (values: number[], v: number) => values.filter((x) => x < v).length / Math.max(1, values.length - 1);
+  const enough = ok.length >= 8;
+  const medianFloor = quantileOf(ok.map((r) => r.noise_floor ?? 0).sort((a, b) => a - b), 0.5);
+  for (const r of ok) {
+    r.noisy = enough && (r.noise_floor ?? 0) > Math.max(60, 4 * medianFloor);
+    if (r.noisy) r.reason = 'unusually noisy or patterned: look at it before trusting any figure';
+    r.z = Math.round(((Math.log1p(r.reference!) - median) / spread) * 100) / 100;
+    const clipped = (r.clipped_shadows_pct ?? 0) + (r.clipped_highlights_pct ?? 0);
+    let exposure = 1 - Math.min(1, clipped / 30);
+    if ((r.luma_mean ?? 128) < 35) exposure *= 0.6;
+    if ((r.luma_mean ?? 128) > 215) exposure *= 0.7;
+    r.quality = Math.round(100 * (0.65 * below(logs, Math.log1p(r.reference!)) + 0.15 * below(globals, r.sharp_global ?? 0) + 0.2 * exposure));
+    const softFace = (r.faces ?? 0) > 0 && r.face_vs_frame != null && r.face_vs_frame < 0.12;
+    r.suspect_blurry = enough && (r.z < -1.2 || softFace);
+    if (r.suspect_blurry && !r.noisy) r.reason = softFace ? 'the face is far softer than the rest of the frame' : 'far softer than the rest of the set';
+  }
+  const order = [...ok].sort((a, b) => b.quality! - a.quality!);
+  order.forEach((r, i) => {
+    const f = i / order.length;
+    r.stars = f < 0.08 ? 5 : f < 0.25 ? 4 : f < 0.6 ? 3 : f < 0.85 ? 2 : 1;
+    if (r.suspect_blurry) r.stars = 1;
+    // A photo whose flattest areas are far noisier than the rest of the set is not a sharp photo, however much
+    // "detail" it seems to have: cap it and ask for a look.
+    if (r.noisy) r.stars = Math.min(r.stars, 2);
+  });
+  return { ok, reference: { median: round1(Math.expm1(median)), p10: round1(Math.expm1(quantileOf([...logs].sort((a, b) => a - b), 0.1))), p90: round1(Math.expm1(quantileOf([...logs].sort((a, b) => a - b), 0.9))) }, enough };
+};
+
 export function useMcpBridge(handlers: McpHandlers) {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
@@ -803,7 +925,11 @@ export function useMcpBridge(handlers: McpHandlers) {
           files.push({ path: relPath(root, image.path), ok: false, error: String(e) });
         }
       }
-      return { ok: files.every((f) => f.ok), files };
+      const failed = files.filter((f) => !f.ok);
+      if (files.length > 20 && args.detail !== 'full') {
+        return { ok: failed.length === 0, count: files.length, failed, note: 'Every photo was checked against its saved metadata. Pass detail "full" for a row per photo.' };
+      }
+      return { ok: failed.length === 0, files, ...(failed.length ? { failed } : {}) };
     };
 
     const overlayParts = async (path: string, maskId: string, maxDimension: number) => {
@@ -866,9 +992,18 @@ export function useMcpBridge(handlers: McpHandlers) {
       let used = '';
       let hardError: string | null = null;
       for (const prompt of prompts) {
-        aiFailures.delete(subMaskId);
-        await ai.handleGenerateAiTextMask(subMaskId, prompt);
-        data = readData();
+        let attempts = 0;
+        for (;;) {
+          aiFailures.delete(subMaskId);
+          await ai.handleGenerateAiTextMask(subMaskId, prompt);
+          data = readData();
+          const failure = aiFailures.get(subMaskId);
+          // Too little free memory is transient: wait a moment and ask again before giving up on the photo.
+          if (data || !failure || !/memor|8007000E/i.test(failure) || attempts >= 2) break;
+          attempts++;
+          note(`dress segmentation hit a memory error, retry ${attempts}`);
+          await sleep(4000);
+        }
         if (data) {
           used = prompt;
           break;
@@ -931,6 +1066,90 @@ export function useMcpBridge(handlers: McpHandlers) {
       return { found: true, prompt: used, ...report };
     };
 
+    // Measure one photo for assess_photos. With faces it is opened in the editor (the face model works on the
+    // loaded photo) and the sharpness of its largest face is measured next to the whole frame.
+    const assessOne = async (p: string, wantFaces: boolean, root: string, roots: string[], inner?: JobCtx): Promise<AssessRow> => {
+      const image = entryFor(p);
+      const row: AssessRow = { path: relPath(root, image.path), ok: true };
+      let adjustments: Adjustments;
+      let maskData: string | null = null;
+      let note: string | undefined;
+      if (wantFaces) {
+        await handle('open_photo', { path: p, root, roots }, inner);
+        adjustments = editor().adjustments;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const found = await invoke<Record<string, any>>(Invokes.GenerateAiFaceMask, {
+              jsAdjustments: getTransformAdjustments(adjustments),
+              path: image.path,
+              parts: FACE_REGION_PARTS,
+              flipHorizontal: adjustments.flipHorizontal,
+              flipVertical: adjustments.flipVertical,
+              orientationSteps: adjustments.orientationSteps,
+              rotation: adjustments.rotation,
+              taskId: `assess-${uuidv4()}`,
+            });
+            if (found.noResult) note = `no face found (${found.noResult})`;
+            else maskData = found.maskDataBase64 ?? null;
+            break;
+          } catch (e) {
+            note = `face detection failed (${String(e)})`;
+            // Too little free memory is the usual cause and passes; anything else will not.
+            if (!/memor|8007000E/i.test(String(e))) break;
+            await sleep(3000);
+          }
+        }
+      } else {
+        adjustments = await adjustmentsFor(image.path);
+      }
+      // Original colours (no user grading), uncropped, so the frame lines up with the face mask.
+      const plain = { ...getOriginalAdjustments(adjustments), crop: null, aspectRatio: INITIAL_ADJUSTMENTS.aspectRatio } as Adjustments;
+      const frame = await render(image.path, plain, ASSESS_SIDE);
+      const W = frame.width;
+      const H = frame.height;
+      const { canvas, ctx } = canvasFrom(W, H);
+      ctx.drawImage(frame, 0, 0);
+      frame.close();
+      const luma = lumaPlane(ctx.getImageData(0, 0, W, H).data, W * H);
+      const stats = statsOf(canvas);
+      // Noise looks like detail to a Laplacian, so the flattest tiles set a floor that is taken off every figure.
+      const tiles = tileEnergies(luma, W, H);
+      const floor = quantileOf(tiles, 0.1);
+      row.noise_floor = round1(floor);
+      row.sharp_global = round1(Math.max(0, laplacianEnergy(luma, W, H, null).energy - floor));
+      row.sharp_region = round1(Math.max(0, quantileOf(tiles, 0.9) - floor));
+      row.luma_mean = stats?.luminance.mean;
+      row.clipped_shadows_pct = stats?.clipped_shadows_pct;
+      row.clipped_highlights_pct = stats?.clipped_highlights_pct;
+      row.faces = 0;
+      row.sharp_face = null;
+      if (maskData) {
+        const maskBitmap = await createImageBitmap(await (await fetch(maskData)).blob());
+        if (Math.abs(maskBitmap.width / maskBitmap.height - W / H) > 0.03) {
+          note = 'the face mask and the photo do not line up (rotated or odd aspect); face sharpness skipped';
+        } else {
+          const g = canvasFrom(W, H);
+          g.ctx.drawImage(maskBitmap, 0, 0, W, H);
+          const px = g.ctx.getImageData(0, 0, W, H).data;
+          const gray = new Uint8Array(W * H);
+          for (let i = 0; i < gray.length; i++) gray[i] = px[i * 4];
+          const faces = faceSharpness(gray, luma, W, H);
+          row.faces = faces.length;
+          if (faces.length) {
+            row.sharp_face = round1(Math.max(0, faces[0].sharp - floor));
+            row.face_area_pct = faces[0].area_pct;
+            // Faces far softer than the rest of the frame mean the focus landed elsewhere.
+            row.face_vs_frame = row.sharp_region! > 1 ? Math.round((row.sharp_face / row.sharp_region!) * 100) / 100 : null;
+          } else {
+            note = 'the face found is too small to measure; ranked on the sharpest region';
+          }
+        }
+        maskBitmap.close();
+      }
+      if (note) row.note = note;
+      return row;
+    };
+
     // Requests the bridge asked to stop, and what each running request is (an export is stopped by the app).
     const stopRequests = new Set<string>();
     const running = new Map<string, string>();
@@ -987,10 +1206,15 @@ export function useMcpBridge(handlers: McpHandlers) {
           const deadline = Date.now() + 30000;
           await sleep(150);
           while (library().isViewLoading && Date.now() < deadline) await sleep(100);
+          const total = library().imageList.length;
+          const visible = visibleList().length;
           return {
             folder: relPath(root, folder) || '.',
-            photos_total: library().imageList.length,
-            photos_visible: visibleList().length,
+            photos_total: total,
+            photos_visible: visible,
+            ...(visible < total
+              ? { warning: `${total - visible} photo(s) are hidden by the active filter (${JSON.stringify(library().filterCriteria)}). Call set_filter with clear true to see them all.` }
+              : {}),
           };
         }
 
@@ -1536,6 +1760,72 @@ export function useMcpBridge(handlers: McpHandlers) {
             ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
             results,
             ...(jpeg ? { jpeg } : {}),
+          };
+        }
+
+        case 'assess': {
+          const paths: string[] = args.paths;
+          if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
+          if (paths.length > 400) fail('Too many photos in one call (max 400)');
+          const wantFaces = args.faces !== false;
+          const inner: JobCtx | undefined = job && { ...job, report: () => {} };
+          const rows: AssessRow[] = [];
+          const absolute = new Map<string, string>(); // displayed path -> the path the editor knows
+          let stopped = false;
+          for (const p of paths) {
+            if (job?.stopped()) {
+              stopped = true;
+              break;
+            }
+            absolute.set(relPath(root, p), p);
+            try {
+              rows.push(await assessOne(p, wantFaces, root, args.roots, inner));
+            } catch (e) {
+              rows.push({ path: relPath(root, p), ok: false, error: e instanceof Error ? e.message : String(e) });
+            }
+            job?.report({ done: rows.length, total: paths.length, last: rows[rows.length - 1].path }, rows.slice(-3));
+          }
+          const ranked = rankAssessments(rows);
+          const byStars: Record<string, string[]> = { '5': [], '4': [], '3': [], '2': [], '1': [] };
+          for (const r of ranked.ok) byStars[String(r.stars)].push(r.path);
+          const suspects = ranked.ok
+            .filter((r) => r.suspect_blurry)
+            .sort((a, b) => a.z! - b.z!)
+            .map((r) => ({ path: r.path, sharp: r.reference, face_vs_frame: r.face_vs_frame, z: r.z, faces: r.faces, reason: r.reason, ...(r.note ? { note: r.note } : {}) }));
+          const checkByEye = ranked.ok.filter((r) => r.noisy).map((r) => ({ path: r.path, noise_floor: r.noise_floor, reason: r.reason }));
+          let applied: unknown;
+          if (args.apply_stars === true && !stopped) {
+            // A RAW+JPEG pair is one shot: the partner file gets the same rating.
+            const sameShot = (a: string, b: string) => norm(a).replace(/\.[^.\\]+$/, '') === norm(b).replace(/\.[^.\\]+$/, '');
+            const failures: unknown[] = [];
+            let rated = 0;
+            for (const stars of [5, 4, 3, 2, 1]) {
+              const group = byStars[String(stars)].map((rel) => absolute.get(rel)!);
+              if (group.length === 0) continue;
+              const withPartners = library().imageList.filter((img) => group.some((g) => sameShot(g, img.path))).map((img) => img.path);
+              const done: any = await metadataOp(root, { paths: withPartners, detail: 'summary' }, Invokes.SetRatingForPaths, (ps) => ({ paths: ps, rating: stars }), (m) => m.rating === stars);
+              rated += withPartners.length;
+              if (!done.ok) failures.push(...done.failed);
+            }
+            applied = { files_rated: rated, failed: failures };
+          }
+          const withFaces = ranked.ok.filter((r) => (r.faces ?? 0) > 0).length;
+          return {
+            photos: paths.length,
+            measured: ranked.ok.length,
+            failed: rows.filter((r) => !r.ok).map((r) => ({ path: r.path, error: r.error })),
+            with_faces: withFaces,
+            without_faces: ranked.ok.length - withFaces,
+            reference_sharpness: ranked.reference,
+            suspect_blurry: suspects,
+            ...(checkByEye.length ? { check_by_eye: checkByEye } : {}),
+            stars: Object.fromEntries(Object.entries(byStars).map(([k, v]) => [k, args.apply_stars === true ? v.length : v])),
+            ...(applied ? { applied } : {}),
+            ...(stopped ? { cancelled: true, not_measured: paths.length - rows.length } : {}),
+            ...(!ranked.enough ? { warning: 'Fewer than 8 photos measured: ranking and blur suspects need a bigger set to mean anything.' } : {}),
+            how_to_read:
+              'Sharpness is the detail energy of the largest face (or of the sharpest region when no face was found); higher is sharper and values only compare inside this run. Every figure has the noise floor of its own photo taken off. suspect_blurry means the face is much softer than the rest of its frame (face_vs_frame under 0.12) or the photo is far below the set (z under -1.2): look at a zoomed preview of the face before trashing. stars are suggested from a quality score (sharpness first, then exposure) by position in the set: top 8% 5, next 17% 4, next 35% 3, next 25% 2, the rest and every blur suspect 1.',
+            ...(args.detail === 'full' ? { rows: ranked.ok.concat(rows.filter((r) => !r.ok)) } : {}),
           };
         }
 

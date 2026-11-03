@@ -162,6 +162,55 @@ fn snapshot(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsStri
 }
 
 /// Folder overview without touching the UI: subfolders and how many supported images each holds.
+/// What a folder holds, read from the disk only: counts by type, RAW+JPEG pairs, edits already there.
+/// It is what `plan_task` builds its plan from.
+#[cfg(windows)]
+fn inventory(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std::io::Result<Value> {
+    use std::collections::{BTreeMap, HashMap};
+    let dir = guard::folder(roots, args.get("folder").and_then(Value::as_str).unwrap_or("."))?;
+    let mut by_extension: BTreeMap<String, u64> = BTreeMap::new();
+    let mut shots: HashMap<String, (bool, bool)> = HashMap::new(); // stem -> (has a RAW, has another format)
+    let (mut raw, mut other, mut sidecars, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name.ends_with(".rrdata") {
+            sidecars += 1;
+            continue;
+        }
+        if !crate::formats::is_supported_image_file(&path) {
+            continue;
+        }
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        *by_extension.entry(ext).or_default() += 1;
+        bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let slot = shots.entry(stem).or_default();
+        if crate::formats::is_raw_file(&path) {
+            raw += 1;
+            slot.0 = true;
+        } else {
+            other += 1;
+            slot.1 = true;
+        }
+    }
+    let pairs = shots.values().filter(|(r, o)| *r && *o).count();
+    Ok(json!({
+        "folder": guard::shown(roots, &dir),
+        "images": raw + other,
+        "raw": raw,
+        "other": other,
+        "by_extension": by_extension,
+        "distinct_shots": shots.len(),
+        "raw_plus_jpeg_pairs": pairs,
+        "already_edited": sidecars,
+        "size_mb": bytes / (1024 * 1024),
+    }))
+}
+
 #[cfg(windows)]
 fn list_folders(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std::io::Result<Value> {
     let dir = match args.get("folder").and_then(Value::as_str) {
@@ -264,13 +313,14 @@ async fn dispatch(
     if !wire::OPS.contains(&op.as_str()) {
         return Err(Error::other("Unknown operation"));
     }
-    // A server that predates the version field is let through; an explicit different number is not.
+    // A server that predates the version field is let through, and so is any version the editor still speaks.
     if let Some(proto) = cmd["proto"].as_u64()
-        && proto != u64::from(wire::PROTOCOL)
+        && !(u64::from(wire::MIN_PROTOCOL)..=u64::from(wire::PROTOCOL)).contains(&proto)
     {
         return Err(Error::other(format!(
-            "[version_mismatch] The MCP server speaks protocol {proto} but this editor speaks {}. Update the older one: \
+            "[version_mismatch] The MCP server speaks protocol {proto} but this editor speaks {} to {}. Update the older one: \
              the server is rapidraw-mcp.exe and the editor is MCP RapidRAW.exe (mcp/install.ps1 refreshes both).",
+            wire::MIN_PROTOCOL,
             wire::PROTOCOL
         )));
     }
@@ -281,6 +331,9 @@ async fn dispatch(
 
     if op == "list_folders" {
         return list_folders(roots, &args);
+    }
+    if op == "inventory" {
+        return inventory(roots, &args);
     }
 
     let mut sources: Vec<PathBuf> = Vec::new();

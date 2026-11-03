@@ -2,6 +2,8 @@ mod bridge_log;
 #[cfg(test)]
 mod bridge_core;
 mod doctor;
+mod plan;
+mod restart;
 mod wire;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -11,7 +13,13 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// Tool input schemas are consumed by many clients and model providers. Keep them plain:
 /// every property is an object with an explicit `type`, and optional fields are not `["x","null"]`.
@@ -125,6 +133,9 @@ struct Rating {
     paths: Vec<String>,
     /// Absolute rating from 0 (unrated) to 5. A rating above 0 clears a reject flag.
     stars: u8,
+    /// "full" returns a row per photo even for big batches (default: batches over 20 return counts and failures only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -134,6 +145,9 @@ struct Flag {
     paths: Vec<String>,
     /// "pick", "reject", or null to clear the flag.
     flag: Option<String>,
+    /// "full" returns a row per photo even for big batches (default: batches over 20 return counts and failures only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -143,6 +157,9 @@ struct Color {
     paths: Vec<String>,
     /// "red", "yellow", "green", "blue", "purple", or null to remove the label.
     color: Option<String>,
+    /// "full" returns a row per photo even for big batches (default: batches over 20 return counts and failures only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -440,8 +457,59 @@ struct JobRef {
     job: String,
 }
 
-#[derive(Clone)]
-struct Editor;
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct JobWait {
+    /// Job id from a reply that said the work is still running or queued.
+    job: String,
+    /// Hold the answer up to this many seconds (at most 40) until the job finishes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_s: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Assess {
+    /// Photos to measure, at most 400 per call; one file per shot (use the RAW of a RAW+JPEG pair).
+    paths: Vec<String>,
+    /// Look for faces and measure the main face (default true). False is faster and ranks on the sharpest region.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    faces: Option<bool>,
+    /// Also write the suggested star ratings to the photos (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apply_stars: Option<bool>,
+    /// "summary" (default) or "full" to include one row of numbers per photo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct PlanTask {
+    /// What the user wants, in their own words.
+    goal: String,
+    /// Folder to plan for (relative to the first allowed folder). Default: the work folder itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct Restart {
+    /// Restart even if the editor still answers (default false: a healthy editor is left alone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force: Option<bool>,
+}
+
+#[derive(Clone, Default)]
+struct Editor {
+    /// Set once plan_task has run in this session; bulk and destructive tools mention it when it has not.
+    planned: Arc<AtomicBool>,
+}
 
 /// What happened when we tried to bring the editor up for an agent.
 #[cfg(windows)]
@@ -496,6 +564,21 @@ fn launch_editor() -> Launch {
         .creation_flags(0x0000_0008 | 0x0000_0200) // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         .spawn();
     if spawned.is_ok() { Launch::Started } else { Launch::NotInstalled }
+}
+
+#[cfg(windows)]
+fn pipe_missing() -> bool {
+    match wire::key() {
+        Ok(key) => tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(wire::pipe_name(&key))
+            .err()
+            .is_some_and(|e| e.raw_os_error() == Some(2)),
+        Err(_) => true,
+    }
+}
+#[cfg(not(windows))]
+fn pipe_missing() -> bool {
+    true
 }
 
 #[cfg(windows)]
@@ -572,11 +655,11 @@ async fn request(_: &Value) -> std::io::Result<Value> {
 }
 
 impl Editor {
-    async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
-        let fail = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
+    /// One request to the editor. Err carries a message ready to show the agent.
+    async fn exchange(&self, op: &str, params: impl Serialize) -> Result<Value, String> {
         let mut cmd = match serde_json::to_value(params) {
             Ok(Value::Object(map)) => Value::Object(map),
-            _ => return fail("Invalid parameters".into()),
+            _ => return Err("Invalid parameters".into()),
         };
         cmd["op"] = json!(op);
         cmd["proto"] = json!(wire::PROTOCOL);
@@ -598,8 +681,29 @@ impl Editor {
         };
         bridge_log::server(&format!("{call} {op} done in {} ms: {summary}", began.elapsed().as_millis()));
         match outcome {
-            Ok(Ok(v)) if v["error"].is_string() => fail(v["error"].as_str().unwrap().into()),
-            Ok(Ok(mut v)) => {
+            Ok(Ok(v)) if v["error"].is_string() => Err(v["error"].as_str().unwrap().into()),
+            Ok(Ok(v)) => Ok(v),
+            // Errors that already carry a [code] come from the launcher above; anything else is the pipe breaking.
+            Ok(Err(e)) if e.to_string().starts_with('[') => Err(e.to_string()),
+            Ok(Err(e)) => Err(format!(
+                "[bridge_connection] Lost the connection to the editor: {e}. The operation may have completed; check status before retrying."
+            )),
+            Err(_) => Err("[server_timeout] Timed out waiting for the editor; the operation may have completed, check status before retrying.".into()),
+        }
+    }
+
+    async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
+        match self.exchange(op, params).await {
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+            Ok(mut v) => {
+                // Work that is hard to undo or takes long should follow a plan; say so once instead of refusing.
+                if matches!(op, "trash" | "select_dress" | "export" | "assess")
+                    && v.get("job").is_none()
+                    && !self.planned.load(Ordering::Relaxed)
+                    && let Some(map) = v.as_object_mut()
+                {
+                    map.insert("note".into(), json!("No plan was made in this session. For a request with several steps, call plan_task first and follow it."));
+                }
                 let mut content = Vec::new();
                 if let Some(image) = v
                     .as_object_mut()
@@ -611,12 +715,6 @@ impl Editor {
                 content.push(ContentBlock::text(v.to_string()));
                 CallToolResult::success(content)
             }
-            // Errors that already carry a [code] come from the launcher above; anything else is the pipe breaking.
-            Ok(Err(e)) if e.to_string().starts_with('[') => fail(e.to_string()),
-            Ok(Err(e)) => fail(format!(
-                "[bridge_connection] Lost the connection to the editor: {e}. The operation may have completed; check status before retrying."
-            )),
-            Err(_) => fail("[server_timeout] Timed out waiting for the editor; the operation may have completed, check status before retrying.".into()),
         }
     }
 }
@@ -767,9 +865,51 @@ impl Editor {
     async fn cancel_export(&self, Parameters(p): Parameters<Empty>) -> CallToolResult {
         self.run("cancel_export", p).await
     }
-    #[tool(description = "Follow a long operation by its job id: state (queued, running, cancelling, done, failed, cancelled), progress, the results so far while it runs, and the full result once done. Answers at once even while the editor is busy.")]
-    async fn job_status(&self, Parameters(p): Parameters<JobRef>) -> CallToolResult {
+    #[tool(description = "Follow a long operation by its job id: state (queued, running, cancelling, done, failed, cancelled), progress, the results so far while it runs, and the full result once done. Answers at once even while the editor is busy; with wait_s it holds the answer until the job finishes (up to 40 s), so you can wait on a long job without a sleep of your own.")]
+    async fn job_status(&self, Parameters(p): Parameters<JobWait>) -> CallToolResult {
         self.run("job_status", p).await
+    }
+    #[tool(description = "Measure the technical quality of many photos at once and rank them: sharpness of the main face (or of the sharpest region when no face is found), overall sharpness, exposure and clipping. Returns the suspected blurry shots, a suggested star rating per photo from best to worst, and with apply_stars writes those ratings. A long job (follow it with job_status). Give one file per shot (the RAW of a RAW+JPEG pair). Use it instead of judging hundreds of photos by eye, then look only at the doubtful ones.")]
+    async fn assess_photos(&self, Parameters(p): Parameters<Assess>) -> CallToolResult {
+        self.run("assess", p).await
+    }
+    #[tool(description = "Recover a frozen editor: when status keeps failing with [ui_not_responding] (a GPU out-of-memory error is the usual cause), close MCP RapidRAW and open it again. Photos and edits are safe because they are saved as you go; jobs that were running are lost, so check what finished and repeat the rest. If RapidRAW switched itself to its OpenGL backend after the crash, which closes at the first use on some cards, the backend is put back to automatic. Does nothing when the editor answers, unless force is true.")]
+    async fn restart_editor(&self, Parameters(p): Parameters<Restart>) -> CallToolResult {
+        let failure = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
+        if p.force != Some(true) {
+            match self.exchange("status", json!({})).await {
+                Ok(_) => return failure("[editor_healthy] The editor answers, so there is nothing to restart. Pass force true to restart it anyway.".into()),
+                Err(m) if m.contains("[stock_rapidraw_open]") || m.contains("[editor_not_installed]") => return failure(m),
+                Err(_) => {}
+            }
+        }
+        let killed = match restart::kill_editor() {
+            Ok(k) => k,
+            Err(e) => return failure(format!("[restart_failed] {e}")),
+        };
+        bridge_log::server(&format!("restart_editor: editor closed={killed}"));
+        restart::clear_launch_lock();
+        let gpu_reset = restart::reset_gpu_backend();
+        // Give Windows a moment to drop the pipe, then let the normal launcher bring the editor back.
+        restart::wait_until(Duration::from_secs(15), || pipe_missing()).await;
+        match self.exchange("status", json!({})).await {
+            Ok(status) => CallToolResult::success(vec![ContentBlock::text(
+                json!({"restarted": true, "closed_old_editor": killed, "gpu_settings_reset": gpu_reset, "status": status,
+                       "note": "Photos and edits were saved as you went. Jobs that were running in the old editor are gone: check with list_photos or get_photo what finished and repeat the rest."}).to_string(),
+            )]),
+            Err(m) => failure(format!("[restart_failed] The old editor was closed but the new one did not come up: {m}")),
+        }
+    }
+    #[tool(description = "Make a plan before working on a request that has several steps. Give the goal in your own words (and the folder); the server reads the folder and returns an ordered plan made of these tools, with the real numbers (photos, RAW+JPEG pairs, edits already there), time estimates, warnings and the limits of the tools. Call it first, tell the user the plan, then follow it.")]
+    async fn plan_task(&self, Parameters(p): Parameters<PlanTask>) -> CallToolResult {
+        let folder = p.folder.clone().unwrap_or_else(|| ".".to_string());
+        match self.exchange("inventory", json!({"folder": folder})).await {
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+            Ok(inventory) => {
+                self.planned.store(true, Ordering::Relaxed);
+                CallToolResult::success(vec![ContentBlock::text(plan::build(&p.goal, &inventory).to_string())])
+            }
+        }
     }
     #[tool(description = "Stop a queued or running operation by its job id. A running one finishes the step it is on (one photo, one segmentation) and keeps what was already done.")]
     async fn cancel_job(&self, Parameters(p): Parameters<JobRef>) -> CallToolResult {
@@ -784,8 +924,8 @@ impl ServerHandler for Editor {
              Workflow: list_folders, open_folder, list_photos, open_photo, preview_photo, set_adjustments or add_mask, \
              preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
              undo if worse, export_photos when done. Never edit without checking the result. \
-             Long operations (export_photos, select_dress, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
-             not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result), \
+             For a request with several steps, call plan_task first, tell the user the plan, then follow it. To cull or rank many photos use assess_photos instead of judging each by eye. Long operations (export_photos, select_dress, assess_photos, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
+             not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result; wait_s holds the answer until it finishes, so there is no need to sleep), \
              stop it with cancel_job, and never repeat the call, which would queue the same work twice. status shows what the editor is running. \
              Failures carry a [code] such as [editor_not_open], [ui_not_responding], [ui_reloaded] or [version_mismatch]: it says what to fix. \
              If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
@@ -807,6 +947,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--doctor") {
         std::process::exit(doctor::run().await);
     }
-    Editor.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    Editor::default().serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
 }

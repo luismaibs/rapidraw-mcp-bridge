@@ -146,7 +146,30 @@ Errors carry a code in brackets that says what to fix: `[editor_not_open]`, `[ed
 `[stock_rapidraw_open]`, `[bridge_not_started]`, `[ui_not_ready]`, `[ui_not_responding]`, `[ui_reloaded]`,
 `[version_mismatch]`, `[unknown_job]`, `[bridge_connection]`, `[server_timeout]`.
 
-## Tools (38)
+## Planning, culling and recovery
+
+- `plan_task {goal, folder}`: call it first for any request with several steps. The server reads the folder (images,
+  RAW+JPEG pairs, edits already there) and returns an ordered plan built from these tools, with time estimates,
+  warnings and the limits of the tools. It understands goals written in Spanish or English (cull, rate, a look, the
+  dress, skin, export). Bulk and destructive tools (`trash_photos`, `select_dress`, `export_photos`, `assess_photos`)
+  add a note to their reply when no plan was made in the session.
+- `assess_photos {paths}`: measures instead of eyeballing. Per photo it takes the sharpness of the largest face (the
+  face model runs on each photo), of the whole frame and of its sharpest region, with the photo's own noise floor
+  taken off, plus exposure and clipping. It returns the suspected blurry shots (the face far softer than the rest of
+  its frame, or far below the set), a suggested star rating per photo by position in the set, and with `apply_stars`
+  writes the stars (a RAW+JPEG partner gets the same rating). A long job: follow it with `job_status`.
+  It ranks photos against each other, so judge the doubtful ones with a zoomed `preview_photo` before trashing.
+- `job_status {job, wait_s}`: with `wait_s` (up to 40) the answer is held until the job finishes, so an agent can
+  wait without a sleep of its own.
+- `restart_editor`: when `status` keeps failing with `[ui_not_responding]` the window is frozen (usually after a GPU
+  out-of-memory error). It closes MCP RapidRAW and opens it again; photos and edits are safe because they are saved
+  as you go, jobs that were running are lost. If RapidRAW switched itself to its OpenGL backend after the crash (which
+  closes at the first use on some cards), it puts the backend back to `auto`. A healthy editor is left alone.
+
+Previews and analyses are rendered at the size that was asked for, not at full resolution and shrunk afterwards: a
+24 MP frame processed whole costs hundreds of MB of GPU memory, and repeating that is what exhausted it.
+
+## Tools (41)
 
 Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
 `get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
@@ -159,13 +182,14 @@ ai-face, ai-dress), `select_dress` (the dress in many photos at once), `update_m
 `mask_overlay`.
 Output: `export_photos`, `cancel_export`.
 Jobs: `job_status`, `cancel_job`.
+Planning and recovery: `plan_task`, `assess_photos`, `restart_editor`.
 
 ## Checks
 
 ```powershell
 .\target\debug\rapidraw-mcp.exe --doctor   # what is wrong and what to do (never starts or changes anything)
 cargo test                 # scheduling of the bridge (queue, jobs, cancel, reload) against a fake editor
-python smoke.py            # handshake, 38 tools, disconnected error path
+python smoke.py            # handshake, 41 tools, disconnected error path
 python smoke.py --live     # full integrated suite against the running editor
 python stress.py raw-copias  # 4 parallel clients, no crossed responses
 python repro.py verify     # saved is real; ranges; paste/reset confirmed (also: busy abandon queue reload jobs)

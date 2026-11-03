@@ -70,6 +70,26 @@ async fn status() -> Result<(Value, u128), (Option<i32>, String)> {
     }
 }
 
+fn gl_backend() -> bool {
+    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return false;
+    };
+    std::fs::read_to_string(base.join("io.github.CyberTimon.RapidRAW").join("settings.json"))
+        .map(|t| t.contains("\"processingBackend\": \"gl\"") || t.contains("\"processingBackend\":\"gl\""))
+        .unwrap_or(false)
+}
+
+/// The last line in the editor's own log that says it ran out of GPU memory or panicked.
+fn editor_crash() -> Option<String> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let text = std::fs::read(base.join("io.github.CyberTimon.RapidRAW").join("logs").join("app.log")).ok()?;
+    let text = String::from_utf8_lossy(&text).to_string();
+    text.lines()
+        .rev()
+        .find(|l| l.contains("GPU device lost") || l.contains("PANIC!"))
+        .map(|l| l.chars().take(180).collect())
+}
+
 fn log_tail() -> Vec<String> {
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     let Some(text) = base.and_then(|b| std::fs::read(b.join("RapidRAW-MCP").join("bridge.log")).ok()) else {
@@ -183,6 +203,26 @@ pub async fn run() -> i32 {
     }
     #[cfg(not(windows))]
     report.warn("bridge", "Windows only");
+
+    println!("\nGPU settings");
+    match gl_backend() {
+        true => report.fail(
+            "processingBackend",
+            "is gl, which RapidRAW sets by itself after a GPU crash",
+            "on cards where OpenGL cannot compile the shaders the editor closes at the first use; call restart_editor (it puts the backend back to auto) or set Processing backend to Auto in RapidRAW's settings",
+        ),
+        false => report.ok("processingBackend", "not forced to gl"),
+    }
+
+    println!("\nEditor log");
+    match editor_crash() {
+        Some(line) => report.fail(
+            "app.log",
+            line,
+            "the editor lost its GPU or crashed; close and reopen MCP RapidRAW (an agent can call restart_editor). Fewer large previews at once, or closing other GPU users, avoids it",
+        ),
+        None => println!("  none"),
+    }
 
     let recent = log_tail();
     println!("\nRecent problems in bridge.log (last 300 lines)");

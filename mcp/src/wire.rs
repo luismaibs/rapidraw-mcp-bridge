@@ -13,17 +13,21 @@ pub const OPS: &[&str] = &[
     "undo", "redo", "preview", "list_masks", "add_mask", "update_mask", "delete_mask",
     "mask_overlay", "export", "cancel_export", "analyze", "transform", "auto_adjust", "set_tags",
     "list_presets", "apply_preset", "describe_adjustments", "list_folders", "select_dress",
-    "job_status", "cancel_job",
+    "job_status", "cancel_job", "assess", "inventory",
 ];
 
 /// Version of the request/reply contract between the server and the editor bridge. A server sending a
 /// different number is refused with a message that says which side to update.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
+
+/// Oldest server the editor still serves. Later versions only added operations, so an agent that was already
+/// connected keeps working after the editor is updated; it just does not see the new tools until it reconnects.
+pub const MIN_PROTOCOL: u32 = 3;
 
 /// Operations that only read state or stop work. They are answered at once, even while a long job holds
 /// the editor; everything else is a job that waits its turn.
 pub fn is_immediate(op: &str) -> bool {
-    matches!(op, "status" | "list_folders" | "cancel_export" | "job_status" | "cancel_job")
+    matches!(op, "status" | "list_folders" | "cancel_export" | "job_status" | "cancel_job" | "inventory")
 }
 
 /// Seconds the editor window may stay silent (no answer and no progress report) on an operation before the
@@ -31,6 +35,7 @@ pub fn is_immediate(op: &str) -> bool {
 pub fn op_timeout(op: &str) -> u64 {
     match op {
         "export" | "select_dress" => 900,
+        "assess" => 600,
         "add_mask" | "update_mask" => 600,
         "preview" | "mask_overlay" | "analyze" => 90,
         "auto_adjust" | "apply_preset" => 90,

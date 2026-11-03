@@ -1735,7 +1735,27 @@ async fn generate_preview_for_path(
             .map_err(|e| e.to_string())?;
         let (transformed_image, unscaled_crop_offset) =
             apply_all_transformations(Cow::Borrowed(base_image.as_ref()), &js_adjustments);
-        let (img_w, img_h) = transformed_image.dimensions();
+        // A preview asked at a size is rendered at that size. Rendering the whole frame and shrinking it
+        // afterwards costs hundreds of MB of GPU memory per 24 MP photo and can exhaust it.
+        let (full_w, full_h) = transformed_image.dimensions();
+        let target = max_dimension.filter(|n| *n >= 200 && full_w.max(full_h) > *n);
+        let (render_image, scale, crop_offset) = match target {
+            Some(n) => {
+                let small = crate::image_processing::downscale_f32_image(transformed_image.as_ref(), n, n);
+                let s = small.width() as f32 / full_w as f32;
+                (
+                    Cow::Owned(small),
+                    s,
+                    (unscaled_crop_offset.0 * s, unscaled_crop_offset.1 * s),
+                )
+            }
+            None => (
+                Cow::Borrowed(transformed_image.as_ref()),
+                1.0,
+                unscaled_crop_offset,
+            ),
+        };
+        let (img_w, img_h) = render_image.dimensions();
         let mask_definitions: Vec<MaskDefinition> = js_adjustments
             .get("masks")
             .and_then(|m| serde_json::from_value(m.clone()).ok())
@@ -1750,8 +1770,8 @@ async fn generate_preview_for_path(
                     def,
                     img_w,
                     img_h,
-                    1.0,
-                    unscaled_crop_offset,
+                    scale,
+                    crop_offset,
                     warped_image.as_deref(),
                 )
             })
@@ -1772,7 +1792,7 @@ async fn generate_preview_for_path(
         let final_image = process_and_get_dynamic_image(
             &context,
             &state,
-            transformed_image.as_ref(),
+            render_image.as_ref(),
             unique_hash,
             RenderRequest {
                 adjustments: all_adjustments,

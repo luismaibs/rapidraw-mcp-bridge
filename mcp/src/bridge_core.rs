@@ -68,6 +68,8 @@ impl Limits {
 }
 
 const KEEP_FINISHED: usize = 12;
+/// Longest a `job_status` call may wait for its job to finish.
+const MAX_WAIT_S: u64 = 40;
 const KEEP_FOR: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -249,7 +251,7 @@ impl<W: Window> Core<W> {
                 }
                 if job.overdue {
                     out["quiet_for_s"] = json!(job.activity.elapsed().as_secs());
-                    out["warning"] = json!("No sign of progress for a long time; the editor window may be frozen. If it stays like this, close and reopen MCP RapidRAW.");
+                    out["warning"] = json!("No sign of progress for a long time; the editor window may be frozen (a GPU out-of-memory error is the usual cause). If it stays like this, call restart_editor.");
                 }
                 out["message"] = json!("Still running. The work continues even if you stop waiting: follow it with job_status, stop it with cancel_job, and do not repeat the call.");
             }
@@ -262,6 +264,20 @@ impl<W: Window> Core<W> {
         match jobs.get(id) {
             Some(job) => self.view(id, job),
             None => json!({"error": format!("[unknown_job] No job {id:?}. Finished jobs are kept for an hour, and only the last {KEEP_FINISHED}.")}),
+        }
+    }
+
+    /// `job_status`, optionally holding the answer until the job finishes (or `wait` passes), so an agent can
+    /// wait on a long job without a sleep of its own.
+    async fn wait_for_job(&self, id: &str, wait: Duration) -> Value {
+        let until = Instant::now() + wait;
+        loop {
+            let view = self.job_status(id);
+            let live = matches!(view["state"].as_str(), Some("queued" | "running" | "cancelling"));
+            if !live || Instant::now() >= until {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -322,7 +338,10 @@ impl<W: Window> Core<W> {
     pub async fn run(self: &Arc<Self>, op: &str, call: &str, args: Map<String, Value>, finalize: Option<Finalize>) -> Result<Value> {
         let job_arg = args.get("job").and_then(Value::as_str).unwrap_or("").to_string();
         match op {
-            "job_status" => return Ok(self.job_status(&job_arg)),
+            "job_status" => {
+                let wait = args.get("wait_s").and_then(Value::as_u64).unwrap_or(0).min(MAX_WAIT_S);
+                return Ok(self.wait_for_job(&job_arg, Duration::from_secs(wait)).await);
+            }
             "cancel_job" => return Ok(self.cancel_job(&job_arg)),
             _ => {}
         }
@@ -448,7 +467,7 @@ impl<W: Window> Core<W> {
                 bridge_log::editor(&format!("{call} {op} no answer from the window in {} s", limit.as_secs()));
                 Err(code(
                     "ui_not_responding",
-                    format!("The editor window did not answer in {} s. It may be frozen or still loading.", limit.as_secs()),
+                    format!("The editor window did not answer in {} s. It may be frozen or still loading; if it stays like this, restart_editor recovers it.", limit.as_secs()),
                 ))
             }
         }
@@ -874,6 +893,36 @@ mod tests {
         let finalize: Finalize = Box::new(|v| v["checked_on_disk"] = json!(true));
         let result = rig.core.run("quick", "a", no_args(), Some(finalize)).await.unwrap();
         assert_eq!(result["checked_on_disk"], true, "{result}");
+    }
+
+    #[tokio::test]
+    async fn job_status_can_wait_for_the_job_to_finish() {
+        let mut l = limits();
+        l.detach = Duration::from_millis(60);
+        let rig = rig(l);
+        let envelope = rig.core.run("slow", "a", no_args(), None).await.unwrap();
+        let id = envelope["job"].as_str().unwrap().to_string();
+        let mut args = job_arg(&id);
+        args.insert("wait_s".into(), json!(5));
+        let began = Instant::now();
+        let view = rig.core.run("job_status", "b", args, None).await.unwrap();
+        assert_eq!(view["state"], "done", "{view}");
+        assert!(began.elapsed() < Duration::from_secs(2), "it should return when the job ends, not when the wait ends");
+    }
+
+    #[tokio::test]
+    async fn job_status_gives_up_waiting_and_reports_the_live_state() {
+        let mut l = limits();
+        l.detach = Duration::from_millis(60);
+        let rig = rig(l);
+        let envelope = rig.core.run("hang", "a", no_args(), None).await.unwrap();
+        let id = envelope["job"].as_str().unwrap().to_string();
+        let mut args = job_arg(&id);
+        args.insert("wait_s".into(), json!(1));
+        let began = Instant::now();
+        let view = rig.core.run("job_status", "b", args, None).await.unwrap();
+        assert_eq!(view["state"], "running", "{view}");
+        assert!(began.elapsed() >= Duration::from_millis(900));
     }
 
     #[tokio::test]
