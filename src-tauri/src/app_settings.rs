@@ -915,7 +915,7 @@ pub fn save_settings(settings: AppSettings, app_handle: AppHandle) -> Result<(),
     crate::immich::apply_settings(&settings.immich);
 
     let state = app_handle.state::<AppState>();
-    let cache_size = settings.image_cache_size.unwrap_or(5) as usize;
+    let cache_size = crate::mcp_bridge::decoded_cache_cap(settings.image_cache_size.unwrap_or(5) as usize);
     state
         .decoded_image_cache
         .lock()

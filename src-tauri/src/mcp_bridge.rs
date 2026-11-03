@@ -1,4 +1,14 @@
 use serde_json::{Map, Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BRIDGE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Decoded photos kept in memory. An agent that assesses or edits hundreds of photos in a row keeps decoding
+/// big RAW files, and the default of five (about 300 MB each) ended in an out-of-memory abort after ~50 minutes
+/// on a 7 GB machine, so while the bridge is on the cache holds at most two.
+pub fn decoded_cache_cap(requested: usize) -> usize {
+    if BRIDGE_ON.load(Ordering::Relaxed) { requested.min(2) } else { requested }
+}
 
 
 #[cfg(windows)]
@@ -483,17 +493,47 @@ async fn fresh_instance(name: &str) -> tokio::net::windows::named_pipe::NamedPip
     }
 }
 
+/// Start the bridge the moment the editor opens, however it was opened (taskbar, shortcut, an agent). When the
+/// configuration is not usable yet (no config.json, no allowed folder that exists, a drive that is still
+/// connecting) the editor stays a normal RapidRAW and tries again every 10 seconds, so the bridge comes up by
+/// itself and nobody has to close the editor and open it again. Why it did not start goes to bridge.log.
 #[cfg(windows)]
 pub fn start(app: tauri::AppHandle) {
+    let Err(first) = try_start(&app) else {
+        return;
+    };
+    bridge_log::editor(&format!("bridge not started yet: {first}; trying again every 10 s"));
+    std::thread::spawn(move || {
+        let mut last = first;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            match try_start(&app) {
+                Ok(()) => return,
+                Err(why) if why != last => {
+                    bridge_log::editor(&format!("bridge still not started: {why}"));
+                    last = why;
+                }
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+/// Ok once the bridge listens; Err says what is missing.
+#[cfg(windows)]
+fn try_start(app: &tauri::AppHandle) -> Result<(), String> {
     use std::{
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
     use tokio::net::windows::named_pipe::ServerOptions;
-    let Ok(config) = wire::config() else {
-        return;
-    };
+    let app = app.clone();
+    let config = wire::config().map_err(|e| format!("cannot read the configuration: {e}"))?;
+    if config.roots.is_empty() {
+        // Not configured for the bridge: behave exactly like stock RapidRAW (and look again later).
+        return Err("no allowed folders in RapidRAW-MCP/config.json (run mcp/setup.ps1)".into());
+    }
     let roots: Vec<PathBuf> = config
         .roots
         .iter()
@@ -501,13 +541,16 @@ pub fn start(app: tauri::AppHandle) {
         .filter(|r| r.is_dir())
         .collect();
     if roots.is_empty() {
-        // Not configured for the bridge: behave exactly like stock RapidRAW.
-        return;
+        return Err(format!("none of the {} allowed folder(s) exists right now", config.roots.len()));
     }
-    let Ok(key) = wire::key() else {
-        log::error!("Invalid MCP secret");
-        return;
-    };
+    let key = wire::key().map_err(|e| format!("invalid secret: {e}"))?;
+    BRIDGE_ON.store(true, Ordering::Relaxed);
+    {
+        use tauri::Manager;
+        let size = crate::app_settings::load_settings(app.clone()).ok().and_then(|s| s.image_cache_size).unwrap_or(5) as usize;
+        let state = app.state::<crate::app_state::AppState>();
+        state.decoded_image_cache.lock().unwrap().set_capacity(decoded_cache_cap(size));
+    }
     let name = wire::pipe_name(&key);
     let core = bridge_core::Core::new(MainWindow(app), bridge_core::Limits::production());
     let _ = CORE.set(core.clone());
@@ -544,4 +587,5 @@ pub fn start(app: tauri::AppHandle) {
             tauri::async_runtime::spawn(serve(client, key, roots.clone(), core.clone()));
         }
     });
+    Ok(())
 }

@@ -3,6 +3,7 @@ mod bridge_log;
 mod bridge_core;
 mod doctor;
 mod plan;
+mod report;
 mod restart;
 mod wire;
 use rmcp::{
@@ -534,13 +535,18 @@ struct Editor {
     planned: Arc<AtomicBool>,
     /// When the editor was last restarted by the server itself, so it is not restarted in a loop.
     recovered: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// The Markdown usage report of this session (%APPDATA%\RapidRAW-MCP\reports).
+    report: Arc<report::Report>,
 }
 
 /// What happened when we tried to bring the editor up for an agent.
 #[cfg(windows)]
 enum Launch {
     Started,
+    /// Somebody else (another agent) is starting it right now.
     AlreadyRunning,
+    /// The editor is open already, usually the user's own window: never touched, only waited for.
+    Open,
     /// The stock RapidRAW is open: it has no bridge, and a second copy would fight over the same settings.
     StockOpen,
     NotInstalled,
@@ -564,7 +570,7 @@ fn launch_editor() -> Launch {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
         .unwrap_or_default();
     if listing.contains("\"mcp rapidraw.exe\"") {
-        return Launch::AlreadyRunning;
+        return Launch::Open;
     }
     if listing.contains("\"rapidraw.exe\"") {
         return Launch::StockOpen;
@@ -612,6 +618,8 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
     let name = wire::pipe_name(&key);
     let started = std::time::Instant::now();
     let mut launched = false;
+    // An editor that was opened by hand and has no bridge will not get one by waiting: stop sooner.
+    let mut patience = 90;
     let mut pipe = loop {
         match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
             Ok(p) => break p,
@@ -625,12 +633,17 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                     let outcome = launch_editor();
                     bridge_log::server(match outcome {
                         Launch::Started => "pipe missing: started MCP RapidRAW",
-                        Launch::AlreadyRunning => "pipe missing: editor already running or being started by another agent",
+                        Launch::AlreadyRunning => "pipe missing: editor being started by another agent",
+                        Launch::Open => "pipe missing: the editor is open (not started by this server) but its bridge is not listening yet",
                         Launch::StockOpen => "pipe missing: the regular RapidRAW is open (no bridge)",
                         Launch::NotInstalled => "pipe missing: MCP RapidRAW is not installed next to the server",
                     });
                     match outcome {
                         Launch::Started | Launch::AlreadyRunning => launched = true,
+                        Launch::Open => {
+                            launched = true;
+                            patience = 30;
+                        }
                         Launch::StockOpen => {
                             return Err(std::io::Error::other(
                                 "[stock_rapidraw_open] The regular RapidRAW is open and has no agent bridge. Close it and retry: MCP RapidRAW will open by itself.",
@@ -643,11 +656,13 @@ async fn request(cmd: &Value) -> std::io::Result<Value> {
                         }
                     }
                 }
-                if started.elapsed() > Duration::from_secs(90) {
-                    bridge_log::server("gave up: the editor bridge did not come up in 90 s");
-                    return Err(std::io::Error::other(
-                        "[bridge_not_started] MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1) and read %APPDATA%\\RapidRAW-MCP\\bridge.log.",
-                    ));
+                if started.elapsed() > Duration::from_secs(patience) {
+                    bridge_log::server(&format!("gave up: the editor bridge did not come up in {patience} s"));
+                    return Err(std::io::Error::other(if patience < 90 {
+                        "[editor_without_bridge] MCP RapidRAW is open but its agent bridge is not listening (it was opened before the bridge could start, or it is an older build). It was not closed or restarted so the user's session is not interrupted: tell the user, and ask them to close and reopen MCP RapidRAW when it suits them. The bridge starts by itself on opening; bridge.log says why it did not."
+                    } else {
+                        "[bridge_not_started] MCP RapidRAW was started but its bridge did not come up in 90 s; check that a folder is configured (mcp/setup.ps1) and read %APPDATA%\\RapidRAW-MCP\\bridge.log."
+                    }));
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
@@ -724,6 +739,7 @@ impl Editor {
         match self.exchange_once("status", json!({})).await {
             Err(again) if again.contains("[ui_not_responding]") => {
                 bridge_log::server("the editor lost its GPU and no longer answers: restarting it");
+                self.report.note("el editor perdio la GPU y dejo de responder: el servidor lo reinicio solo");
                 match self.restart().await {
                     Ok(_) => Err("[editor_restarted] The editor had lost its GPU and stopped answering, so it was restarted. Photos and edits are saved; jobs that were running are gone. Check what finished (list_photos or get_photo) and repeat the rest.".into()),
                     Err(e) => Err(format!("{message} (the automatic restart failed: {e})")),
@@ -758,8 +774,8 @@ impl Editor {
             Err(_) => format!("server budget of {} s elapsed", budget.as_secs()),
         };
         bridge_log::server(&format!("{call} {op} done in {} ms: {summary}", began.elapsed().as_millis()));
-        match outcome {
-            Ok(Ok(v)) if v["error"].is_string() => Err(v["error"].as_str().unwrap().into()),
+        let result = match outcome {
+            Ok(Ok(v)) if v["error"].is_string() => Err(v["error"].as_str().unwrap().to_string()),
             Ok(Ok(v)) => Ok(v),
             // Errors that already carry a [code] come from the launcher above; anything else is the pipe breaking.
             Ok(Err(e)) if e.to_string().starts_with('[') => Err(e.to_string()),
@@ -767,7 +783,9 @@ impl Editor {
                 "[bridge_connection] Lost the connection to the editor: {e}. The operation may have completed; check status before retrying."
             )),
             Err(_) => Err("[server_timeout] Timed out waiting for the editor; the operation may have completed, check status before retrying.".into()),
-        }
+        };
+        self.report.call(op, &call, began.elapsed(), result.as_ref().map_err(String::as_str));
+        result
     }
 
     async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
@@ -955,7 +973,7 @@ impl Editor {
     async fn assess_photos(&self, Parameters(p): Parameters<Assess>) -> CallToolResult {
         self.run("assess", p).await
     }
-    #[tool(description = "Recover a frozen editor: when status keeps failing with [ui_not_responding] (a GPU out-of-memory error is the usual cause), close MCP RapidRAW and open it again. Photos and edits are safe because they are saved as you go; jobs that were running are lost, so check what finished and repeat the rest. If RapidRAW switched itself to its OpenGL backend after the crash, which closes at the first use on some cards, the backend is put back to automatic. Does nothing when the editor answers, unless force is true.")]
+    #[tool(description = "Recover a frozen editor. Only for an editor that is frozen, and it closes the window the user may be working in: never use it just because the bridge is missing (that is [editor_without_bridge]: ask the user to reopen the editor). When status keeps failing with [ui_not_responding] (a GPU out-of-memory error is the usual cause), close MCP RapidRAW and open it again. Photos and edits are safe because they are saved as you go; jobs that were running are lost, so check what finished and repeat the rest. If RapidRAW switched itself to its OpenGL backend after the crash, which closes at the first use on some cards, the backend is put back to automatic. Does nothing when the editor answers, unless force is true.")]
     async fn restart_editor(&self, Parameters(p): Parameters<Restart>) -> CallToolResult {
         let failure = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
         if p.force != Some(true) {
@@ -977,6 +995,7 @@ impl Editor {
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
             Ok(inventory) => {
                 self.planned.store(true, Ordering::Relaxed);
+                self.report.planned();
                 CallToolResult::success(vec![ContentBlock::text(plan::build(&p.goal, &inventory).to_string())])
             }
         }
@@ -988,6 +1007,16 @@ impl Editor {
 }
 #[rmcp::tool_handler]
 impl ServerHandler for Editor {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+        let client = &request.client_info;
+        self.report.client(format!("{} {}", client.name, client.version));
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Controls a running RapidRAW through its real editor. Paths are relative to the first allowed folder, or absolute inside any allowed folder (see list_folders). \
@@ -997,6 +1026,9 @@ impl ServerHandler for Editor {
              For a request with several steps, call plan_task first, tell the user the plan, then follow it. To cull or rank many photos use assess_photos instead of judging each by eye. Long operations (export_photos, select_dress, assess_photos, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
              not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result; wait_s holds the answer until it finishes, so there is no need to sleep), \
              stop it with cancel_job, and never repeat the call, which would queue the same work twice. status shows what the editor is running. \
+             The editor may be the user's own session, open and in use right now: never close, restart or reopen it on your own, and do not open another folder or change the active photo unless asked. \
+             When the user says 'my session' or 'what I have open', call status (open folder, active photo, selection, filters) and then get_photo or list_photos, and work on that. \
+             If [editor_without_bridge] comes back, the editor is open without the agent bridge: tell the user and ask them to reopen it when convenient; do not restart it yourself. \
              Failures carry a [code] such as [editor_not_open], [ui_not_responding], [ui_reloaded] or [version_mismatch]: it says what to fix. \
              If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
              and the analysis block that every preview carries. \

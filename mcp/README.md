@@ -76,6 +76,25 @@ Look for `TIMEOUT`, `NOT delivered`, `OUT OF SYNC`, `STOPPED`, `rejected`. `rapi
 log, checks the configuration, the install and the bridge, and prints the fix for each problem.
 RapidRAW's own `app.log` keeps the previous run as `app.previous.log`.
 
+## Usage reports (one Markdown file per session)
+
+Every agent session that uses the MCP leaves a report in `%APPDATA%\RapidRAW-MCP\reports\`, named
+`<UTC date>-<UTC time>_pid<server pid>.md`. The server writes it after every call (so it is complete even if the
+agent just closes; a connection that never calls a tool leaves none), and it holds:
+
+- the verdict (`CORRECTA`, `CON AVISOS` or `CON FALLOS`), the start time (UTC), the agent that connected and the
+  server version;
+- **Que hay que corregir**: each failed call (`FALLO`) and each call that succeeded but did not do everything
+  (`AVISO`: photos with `ok: false`, `saved: false`, warnings, a failed or cancelled job), with the `[code]` of the
+  error and what to try; plus automatic observations (an automatic editor restart, bulk tools used without
+  `plan_task`, calls over 45 s);
+- a table per operation (calls, ok, warnings, failures, total time, slowest) and the call log, with the same 8
+  character call id that `bridge.log` uses, so the technical detail is one search away. Past 400 calls the first
+  and last ones and every problem are kept.
+
+Only names, timings and error text go in: no images or file contents. To review how the MCP has been doing, open
+the latest reports (or search them for `FALLO`).
+
 ## For agents that cannot see images
 
 Every `preview_photo` carries an `analysis` block (mean RGB, luminance percentiles, clipped
@@ -159,6 +178,11 @@ Errors carry a code in brackets that says what to fix: `[editor_not_open]`, `[ed
   its frame, or far below the set), a suggested star rating per photo by position in the set, and with `apply_stars`
   writes the stars (a RAW+JPEG partner gets the same rating). A long job: follow it with `job_status`.
   It ranks photos against each other, so judge the doubtful ones with a zoomed `preview_photo` before trashing.
+  Photos are compared with the others of their own file type (one camera: ARW, DNG, CR2 render very different
+  amounts of fine detail at the same size) once a type has 8 photos; a photo is a blur suspect only when it is far
+  below its type (z under -2 and under half its typical sharpness) or its face is far softer than its frame and (z under -1) than the faces of its type. With
+  faces the frame is measured at 2000 px instead of 1200. While the bridge is on, the editor keeps at most two decoded
+  photos in memory (the default of five ended in an out-of-memory abort after ~50 minutes on 7 GB).
 - `job_status {job, wait_s}`: with `wait_s` (up to 40) the answer is held until the job finishes, so an agent can
   wait without a sleep of its own.
 - `restart_editor`: when `status` keeps failing with `[ui_not_responding]` the window is frozen (usually after a GPU

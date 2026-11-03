@@ -261,6 +261,29 @@ const smallCanvas = (source: CanvasImageSource & { width: number; height: number
   return canvas;
 };
 
+// A render that did not finish leaves a pure white block along the right or bottom edge while the rest of the
+// frame is normal. Seen once on a DNG right after a long job; a repeat of the same call renders it whole.
+const looksIncomplete = (bitmap: ImageBitmap) => {
+  const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, 64);
+  const w = small.width;
+  const h = small.height;
+  const data = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, w, h).data;
+  const white = (x: number, y: number) => {
+    const i = (y * w + x) * 4;
+    return data[i] >= 253 && data[i + 1] >= 253 && data[i + 2] >= 253;
+  };
+  const kx = Math.max(2, Math.floor(w * 0.2));
+  const ky = Math.max(2, Math.floor(h * 0.2));
+  const share = (x0: number, x1: number, y0: number, y1: number) => {
+    let n = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (white(x, y)) n++;
+    return n / Math.max(1, (x1 - x0) * (y1 - y0));
+  };
+  // The strip is blank and the rest of the frame is not: a plain white photo is not a failed render.
+  if (share(w - kx, w, 0, h) === 1 && share(0, w - kx, 0, h) < 0.5) return true;
+  return share(0, w, h - ky, h) === 1 && share(0, w, 0, h - ky) < 0.5;
+};
+
 // Mask coverage figures from the overlay bitmap (its alpha is half the mask intensity).
 const coverageOf = (overlay: ImageBitmap | null, width: number, height: number) => {
   const { canvas, ctx } = canvasFrom(width, height);
@@ -571,7 +594,12 @@ const lumaGrid = (canvas: HTMLCanvasElement) => {
 
 // Photo quality measurement (assess_photos). Sharpness is the mean squared Laplacian of the luminance of
 // a 1200 px frame: the more fine detail, the higher. The values only compare photos measured the same way.
+// When faces are measured the frame is 2000 px, so a small face still has enough pixels to tell sharp from soft.
 const ASSESS_SIDE = 1200;
+const ASSESS_SIDE_FACES = 2000;
+// A camera (told apart by file type here) needs this many photos before it is ranked against its own kind;
+// RAW files of different sensors render with very different amounts of fine detail at the same size.
+const ASSESS_MIN_GROUP = 8;
 const FACE_REGION_PARTS = ['faceSkin', 'eyebrows', 'eyeWhites', 'iris', 'lips', 'teeth', 'nose'];
 
 type AssessRow = {
@@ -579,6 +607,7 @@ type AssessRow = {
   ok: boolean;
   error?: string;
   note?: string;
+  group?: string;
   faces?: number;
   face_area_pct?: number | null;
   sharp_face?: number | null;
@@ -639,7 +668,8 @@ const tileEnergies = (luma: Float32Array, W: number, H: number) => {
 const faceSharpness = (gray: Uint8Array, luma: Float32Array, W: number, H: number) => {
   let bin = new Uint8Array(W * H);
   for (let i = 0; i < bin.length; i++) if (gray[i] > 127) bin[i] = 1;
-  for (let k = 0; k < 3; k++) bin = morph3(bin, W, H, false);
+  const shrink = Math.max(3, Math.round((3 * Math.max(W, H)) / ASSESS_SIDE));
+  for (let k = 0; k < shrink; k++) bin = morph3(bin, W, H, false);
   const { labels, areas, count } = labelComponents(bin, W, H);
   const faces: Array<{ area_pct: number; sharp: number }> = [];
   for (let c = 1; c <= count; c++) {
@@ -654,30 +684,58 @@ const faceSharpness = (gray: Uint8Array, luma: Float32Array, W: number, H: numbe
 const quantileOf = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0);
 const round1 = (v: number) => Math.round(v * 10) / 10;
 
+const groupOf = (path: string) => (/\.([^.\/]+)$/.exec(path)?.[1] ?? '').toLowerCase();
+
 // Rank a set of measured photos. Sharpness decides most of the score; exposure and overall detail the rest.
-// A photo is a blur suspect when its reference sharpness (main face, else sharpest region) is far below the set's.
-const rankAssessments = (rows: AssessRow[]) => {
+// A photo is a blur suspect when its reference sharpness (main face, else sharpest region) is far below that of its
+// own kind: photos of one file type (one camera) are compared with each other, so a sensor that renders less fine
+// detail is not flagged for being itself. A type with too few photos is compared with the whole set.
+// `side` is the frame size the photos were measured at; the absolute noise limit grows with it.
+const rankAssessments = (rows: AssessRow[], side = ASSESS_SIDE) => {
   const ok = rows.filter((r) => r.ok);
-  for (const r of ok) r.reference = r.sharp_face ?? r.sharp_region ?? 0;
-  const logs = ok.map((r) => Math.log1p(r.reference!));
-  const median = quantileOf([...logs].sort((a, b) => a - b), 0.5);
-  const spread = quantileOf(logs.map((v) => Math.abs(v - median)).sort((a, b) => a - b), 0.5) * 1.4826 || 0.1;
-  const globals = ok.map((r) => r.sharp_global ?? 0);
+  for (const r of ok) {
+    r.reference = r.sharp_face ?? r.sharp_region ?? 0;
+    r.group = groupOf(r.path);
+  }
+  const sortedLogs = (set: AssessRow[]) => set.map((r) => Math.log1p(r.reference!)).sort((a, b) => a - b);
+  const groupStats = (set: AssessRow[]) => {
+    const sorted = sortedLogs(set);
+    const median = quantileOf(sorted, 0.5);
+    return {
+      sorted,
+      median,
+      spread: quantileOf(sorted.map((v) => Math.abs(v - median)).sort((a, b) => a - b), 0.5) * 1.4826 || 0.1,
+      globals: set.map((r) => r.sharp_global ?? 0),
+      medianFloor: quantileOf(set.map((r) => r.noise_floor ?? 0).sort((a, b) => a - b), 0.5),
+    };
+  };
+  const overall = groupStats(ok);
+  const groups = new Map<string, ReturnType<typeof groupStats>>();
+  for (const g of new Set(ok.map((r) => r.group!))) {
+    const members = ok.filter((r) => r.group === g);
+    if (members.length >= ASSESS_MIN_GROUP && members.length < ok.length) groups.set(g, groupStats(members));
+  }
   const below = (values: number[], v: number) => values.filter((x) => x < v).length / Math.max(1, values.length - 1);
   const enough = ok.length >= 8;
-  const medianFloor = quantileOf(ok.map((r) => r.noise_floor ?? 0).sort((a, b) => a - b), 0.5);
+  const noiseLimit = 60 * (side / ASSESS_SIDE);
   for (const r of ok) {
-    r.noisy = enough && (r.noise_floor ?? 0) > Math.max(60, 4 * medianFloor);
+    const st = groups.get(r.group!) ?? overall;
+    r.noisy = enough && (r.noise_floor ?? 0) > Math.max(noiseLimit, 4 * st.medianFloor);
     if (r.noisy) r.reason = 'unusually noisy or patterned: look at it before trusting any figure';
-    r.z = Math.round(((Math.log1p(r.reference!) - median) / spread) * 100) / 100;
+    r.z = Math.round(((Math.log1p(r.reference!) - st.median) / st.spread) * 100) / 100;
     const clipped = (r.clipped_shadows_pct ?? 0) + (r.clipped_highlights_pct ?? 0);
     let exposure = 1 - Math.min(1, clipped / 30);
     if ((r.luma_mean ?? 128) < 35) exposure *= 0.6;
     if ((r.luma_mean ?? 128) > 215) exposure *= 0.7;
-    r.quality = Math.round(100 * (0.65 * below(logs, Math.log1p(r.reference!)) + 0.15 * below(globals, r.sharp_global ?? 0) + 0.2 * exposure));
-    const softFace = (r.faces ?? 0) > 0 && r.face_vs_frame != null && r.face_vs_frame < 0.12;
-    r.suspect_blurry = enough && (r.z < -1.2 || softFace);
-    if (r.suspect_blurry && !r.noisy) r.reason = softFace ? 'the face is far softer than the rest of the frame' : 'far softer than the rest of the set';
+    r.quality = Math.round(100 * (0.65 * below(st.sorted, Math.log1p(r.reference!)) + 0.15 * below(st.globals, r.sharp_global ?? 0) + 0.2 * exposure));
+    // A face far softer than the frame is only a suspect when it is also soft for its kind: a chandelier or a
+    // lamp makes the frame's sharpest region huge and any ordinary face look soft next to it.
+    const softFace = (r.faces ?? 0) > 0 && r.face_vs_frame != null && r.face_vs_frame < 0.12 && r.z < -1;
+    // Inside one kind roughly one photo in ten sits 1.2 spreads below the middle without being blurry, so a plain
+    // z limit is not enough: the photo must also hold under half of the typical sharpness of its kind.
+    const farBelow = r.z < -2 && r.reference! < 0.5 * Math.expm1(st.median);
+    r.suspect_blurry = enough && (farBelow || softFace);
+    if (r.suspect_blurry && !r.noisy) r.reason = softFace ? 'the face is far softer than the rest of the frame' : 'far softer than the rest of its kind';
   }
   const order = [...ok].sort((a, b) => b.quality! - a.quality!);
   order.forEach((r, i) => {
@@ -688,7 +746,13 @@ const rankAssessments = (rows: AssessRow[]) => {
     // "detail" it seems to have: cap it and ask for a look.
     if (r.noisy) r.stars = Math.min(r.stars, 2);
   });
-  return { ok, reference: { median: round1(Math.expm1(median)), p10: round1(Math.expm1(quantileOf([...logs].sort((a, b) => a - b), 0.1))), p90: round1(Math.expm1(quantileOf([...logs].sort((a, b) => a - b), 0.9))) }, enough };
+  const reference = (st: ReturnType<typeof groupStats>) => ({ median: round1(Math.expm1(st.median)), p10: round1(Math.expm1(quantileOf(st.sorted, 0.1))), p90: round1(Math.expm1(quantileOf(st.sorted, 0.9))) });
+  return {
+    ok,
+    reference: reference(overall),
+    by_group: Object.fromEntries([...groups].map(([g, st]) => [g, { photos: st.sorted.length, ...reference(st) }])),
+    enough,
+  };
 };
 
 export function useMcpBridge(handlers: McpHandlers) {
@@ -830,12 +894,18 @@ export function useMcpBridge(handlers: McpHandlers) {
     };
 
     const render = async (path: string, adjustments: Adjustments, maxDimension: number) => {
-      const buffer = await invoke<ArrayBuffer>('generate_preview_for_path', {
-        path,
-        jsAdjustments: adjustments,
-        maxDimension,
-      });
-      return bytesToBitmap(buffer, 'image/jpeg');
+      for (let attempt = 0; ; attempt++) {
+        const buffer = await invoke<ArrayBuffer>('generate_preview_for_path', {
+          path,
+          jsAdjustments: adjustments,
+          maxDimension,
+        });
+        const bitmap = await bytesToBitmap(buffer, 'image/jpeg');
+        if (attempt >= 2 || !looksIncomplete(bitmap)) return bitmap;
+        note(`render looks incomplete (blank edge), asking again (${attempt + 1})`);
+        bitmap.close();
+        await sleep(1500);
+      }
     };
 
     // Coordinates are fractions of the oriented, uncropped image; masks are stored in image pixels.
@@ -1138,7 +1208,7 @@ export function useMcpBridge(handlers: McpHandlers) {
       }
       // Original colours (no user grading), uncropped, so the frame lines up with the face mask.
       const plain = { ...getOriginalAdjustments(adjustments), crop: null, aspectRatio: INITIAL_ADJUSTMENTS.aspectRatio } as Adjustments;
-      const frame = await render(image.path, plain, ASSESS_SIDE);
+      const frame = await render(image.path, plain, wantFaces ? ASSESS_SIDE_FACES : ASSESS_SIDE);
       const W = frame.width;
       const H = frame.height;
       const { canvas, ctx } = canvasFrom(W, H);
@@ -1543,6 +1613,7 @@ export function useMcpBridge(handlers: McpHandlers) {
               return [sources[i].label, { ...statsOf(small), luma_grid_3x3: lumaGrid(small) }];
             }),
           );
+          const incomplete = sources.some(({ bitmap }) => looksIncomplete(bitmap));
           // Full-size decoded frames hold tens of megabytes each; do not wait for the garbage collector.
           sources.forEach(({ bitmap }) => bitmap.close());
           return {
@@ -1551,6 +1622,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             compare,
             analysis,
             region: region ?? null,
+            ...(incomplete ? { warning: 'The render still looks incomplete (a blank white edge) after three tries; ask again before judging this photo.' } : {}),
             width: canvas.width,
             height: canvas.height,
             native_size: { width: cropped[0].sw, height: cropped[0].sh },
@@ -1647,6 +1719,22 @@ export function useMcpBridge(handlers: McpHandlers) {
           for (const [step, generate] of generators.entries()) {
             job?.report({ done: step, total: generators.length, last: 'segmenting' });
             await generate();
+            // The original of a big RAW may still be loading when the segmentation asks for it, and memory can be
+            // short for a moment: both pass, so wait and ask again before the photo counts as failed. (The dress
+            // component does its own retries.)
+            for (let attempt = 1; attempt <= 3 && dressReports.length === 0; attempt++) {
+              const current = findMask(container.id);
+              const transient = subMasks.some(
+                (sm: SubMask) =>
+                  !current.subMasks.find((x: SubMask) => x.id === sm.id)?.parameters?.maskDataBase64 &&
+                  /memor|8007000E|bad alloc|No original image loaded/i.test(aiFailures.get(sm.id) ?? ''),
+              );
+              if (!transient) break;
+              note(`AI mask hit a transient error, retry ${attempt}`);
+              await sleep(3000 * attempt);
+              for (const sm of subMasks) aiFailures.delete(sm.id);
+              await generate();
+            }
           }
           const result = findMask(container.id);
           const aiIds = new Set(specs.map((spec, i) => (String(spec.type).startsWith('ai-') ? subMasks[i].id : null)).filter(Boolean));
@@ -1922,7 +2010,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             }
             job?.report({ done: rows.length, total: paths.length, last: rows[rows.length - 1].path }, rows.slice(-3));
           }
-          const ranked = rankAssessments(rows);
+          const ranked = rankAssessments(rows, wantFaces ? ASSESS_SIDE_FACES : ASSESS_SIDE);
           const byStars: Record<string, string[]> = { '5': [], '4': [], '3': [], '2': [], '1': [] };
           for (const r of ranked.ok) byStars[String(r.stars)].push(r.path);
           const suspects = ranked.ok
@@ -1954,6 +2042,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             with_faces: withFaces,
             without_faces: ranked.ok.length - withFaces,
             reference_sharpness: ranked.reference,
+            ...(Object.keys(ranked.by_group).length ? { reference_by_file_type: ranked.by_group } : {}),
             suspect_blurry: suspects,
             ...(checkByEye.length ? { check_by_eye: checkByEye } : {}),
             stars: Object.fromEntries(Object.entries(byStars).map(([k, v]) => [k, args.apply_stars === true ? v.length : v])),
@@ -1961,7 +2050,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             ...(stopped ? { cancelled: true, not_measured: paths.length - rows.length } : {}),
             ...(!ranked.enough ? { warning: 'Fewer than 8 photos measured: ranking and blur suspects need a bigger set to mean anything.' } : {}),
             how_to_read:
-              'Sharpness is the detail energy of the largest face (or of the sharpest region when no face was found); higher is sharper and values only compare inside this run. Every figure has the noise floor of its own photo taken off. suspect_blurry means the face is much softer than the rest of its frame (face_vs_frame under 0.12) or the photo is far below the set (z under -1.2): look at a zoomed preview of the face before trashing. stars are suggested from a quality score (sharpness first, then exposure) by position in the set: top 8% 5, next 17% 4, next 35% 3, next 25% 2, the rest and every blur suspect 1.',
+              'Sharpness is the detail energy of the largest face (or of the sharpest region when no face was found); higher is sharper and values only compare inside this run, and each file type (camera) is judged against its own kind. Every figure has the noise floor of its own photo taken off. suspect_blurry means the face is much softer than the rest of its frame (face_vs_frame under 0.12) and soft among the faces of its file type (z under -1), or the photo is far below the photos of its own file type (z under -2 and under half the typical sharpness of its type; a file type with fewer than 8 photos is compared with the whole set): look at a zoomed preview of the face before trashing. stars are suggested from a quality score (sharpness first, then exposure) by position in the set: top 8% 5, next 17% 4, next 35% 3, next 25% 2, the rest and every blur suspect 1.',
             ...(args.detail === 'full' ? { rows: ranked.ok.concat(rows.filter((r) => !r.ok)) } : {}),
           };
         }

@@ -20,7 +20,9 @@ fn file() -> Option<PathBuf> {
     Some(dir.join("bridge.log"))
 }
 
-fn stamp() -> String {
+/// UTC time as `YYYY-MM-DD HH:MM:SS.mmmZ`; the usage reports use it too.
+#[allow(dead_code)]
+pub fn stamp() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = now.as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
