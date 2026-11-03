@@ -48,6 +48,8 @@ pub struct Limits {
     pub detach: Duration,
     /// How long the window may stay silent (no progress, no answer) before a job counts as overdue.
     pub budget: fn(&str) -> Duration,
+    /// How long a running job may ignore a cancel request before it is reported as cancelled anyway.
+    pub cancel_grace: Duration,
 }
 
 impl Limits {
@@ -63,6 +65,7 @@ impl Limits {
             startup: Duration::from_secs(90),
             detach: Duration::from_secs(detach),
             budget: |op| Duration::from_secs(wire::op_timeout(op)),
+            cancel_grace: Duration::from_secs(90),
         }
     }
 }
@@ -91,6 +94,9 @@ struct Job {
     activity: Instant,
     overdue: bool,
     cancel: bool,
+    cancel_at: Option<Instant>,
+    /// The cancel went unanswered past the grace period: reported as cancelled while the window catches up.
+    forced: bool,
     /// The caller was handed the job id, so the job no longer depends on it staying connected.
     detached: bool,
     progress: Option<Value>,
@@ -121,6 +127,7 @@ fn reloaded() -> Value {
 fn state_of(job: &Job) -> &'static str {
     match job.phase {
         Phase::Queued => "queued",
+        Phase::Running if job.forced => "cancelled",
         Phase::Running if job.cancel => "cancelling",
         Phase::Running => "running",
         Phase::Finished => match job.result.as_ref() {
@@ -254,6 +261,10 @@ impl<W: Window> Core<W> {
                     out["warning"] = json!("No sign of progress for a long time; the editor window may be frozen (a GPU out-of-memory error is the usual cause). If it stays like this, call restart_editor.");
                 }
                 out["message"] = json!("Still running. The work continues even if you stop waiting: follow it with job_status, stop it with cancel_job, and do not repeat the call.");
+                if job.forced {
+                    out["forced"] = json!(true);
+                    out["message"] = json!("Cancelled, but the editor has not confirmed it: it may still be finishing the step it was on, and the queue stays closed until it answers. If it is frozen, restart_editor recovers it.");
+                }
             }
         }
         out
@@ -301,6 +312,7 @@ impl<W: Window> Core<W> {
             }
             Phase::Running => {
                 job.cancel = true;
+                job.cancel_at.get_or_insert_with(Instant::now);
                 bridge_log::editor(&format!("{} {} cancel requested", job.call, job.op));
                 let mut v = self.view(id, jobs.get(id).unwrap());
                 v["note"] = json!("The editor was asked to stop. It finishes the step it is on (one photo, one segmentation); job_status then shows what was done.");
@@ -367,6 +379,8 @@ impl<W: Window> Core<W> {
                 activity: Instant::now(),
                 overdue: false,
                 cancel: false,
+                cancel_at: None,
+                forced: false,
                 detached: false,
                 progress: None,
                 partial: None,
@@ -548,6 +562,15 @@ impl<W: Window> Core<W> {
                                         if newly {
                                             job.overdue = true;
                                         }
+                                        if !job.forced && job.cancel_at.is_some_and(|at| at.elapsed() > self.limits.cancel_grace) {
+                                            job.forced = true;
+                                            bridge_log::editor(&format!(
+                                                "{} {} cancel not honoured in {} s: reported as cancelled while the editor catches up",
+                                                job.call,
+                                                job.op,
+                                                self.limits.cancel_grace.as_secs()
+                                            ));
+                                        }
                                         (job.cancel, newly)
                                     }
                                     None => (false, false),
@@ -674,6 +697,7 @@ mod tests {
             startup: Duration::from_millis(150),
             detach: Duration::from_millis(1500),
             budget: tiny,
+            cancel_grace: Duration::from_millis(300),
         }
     }
 
@@ -885,6 +909,24 @@ mod tests {
             assert!(asked.elapsed() < Duration::from_millis(350), "the job did not stop: {view}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_the_window_never_honours_is_reported_as_cancelled() {
+        let mut l = limits();
+        l.detach = Duration::from_millis(60);
+        let rig = rig(l);
+        // "hang" never answers and never looks at the stop request.
+        let envelope = rig.core.run("hang", "a", no_args(), None).await.unwrap();
+        let id = envelope["job"].as_str().unwrap().to_string();
+        let cancelling = rig.core.run("cancel_job", "b", job_arg(&id), None).await.unwrap();
+        assert_eq!(cancelling["state"], "cancelling", "{cancelling}");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let view = rig.core.job_status(&id);
+        assert_eq!(view["state"], "cancelled", "{view}");
+        assert_eq!(view["forced"], true, "{view}");
+        // The turn is still held by the silent window: it shows up as busy, not as free.
+        assert_eq!(rig.core.snapshot()["running"]["job"], id.as_str());
     }
 
     #[tokio::test]

@@ -50,6 +50,20 @@ pub fn reset_gpu_backend() -> Vec<String> {
     changed
 }
 
+/// The editor's own log says it lost the GPU or panicked in this run. A window that then stops answering is
+/// not busy, it is dead.
+pub fn gpu_trouble_logged() -> bool {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+        return false;
+    };
+    std::fs::read(base.join("io.github.CyberTimon.RapidRAW").join("logs").join("app.log"))
+        .map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            text.contains("GPU device lost") || text.contains("PANIC!")
+        })
+        .unwrap_or(false)
+}
+
 /// The launcher skips starting an editor while a fresh lock file says another agent is doing it; after a
 /// deliberate kill that lock is stale.
 pub fn clear_launch_lock() {

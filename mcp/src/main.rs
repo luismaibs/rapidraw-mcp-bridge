@@ -509,6 +509,8 @@ struct Restart {
 struct Editor {
     /// Set once plan_task has run in this session; bulk and destructive tools mention it when it has not.
     planned: Arc<AtomicBool>,
+    /// When the editor was last restarted by the server itself, so it is not restarted in a loop.
+    recovered: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 /// What happened when we tried to bring the editor up for an agent.
@@ -655,10 +657,63 @@ async fn request(_: &Value) -> std::io::Result<Value> {
 }
 
 impl Editor {
-    /// One request to the editor. Err carries a message ready to show the agent.
+    /// Close the editor and open it again. Everything is saved as you go; running jobs are lost.
+    async fn restart(&self) -> Result<Value, String> {
+        let killed = restart::kill_editor().map_err(|e| format!("[restart_failed] {e}"))?;
+        bridge_log::server(&format!("restart_editor: editor closed={killed}"));
+        restart::clear_launch_lock();
+        let gpu_reset = restart::reset_gpu_backend();
+        // Give Windows a moment to drop the pipe, then let the normal launcher bring the editor back.
+        restart::wait_until(Duration::from_secs(15), || pipe_missing()).await;
+        match self.exchange_once("status", json!({})).await {
+            Ok(status) => Ok(json!({
+                "restarted": true,
+                "closed_old_editor": killed,
+                "gpu_settings_reset": gpu_reset,
+                "status": status,
+                "note": "Photos and edits were saved as you went. Jobs that were running in the old editor are gone: check with list_photos or get_photo what finished and repeat the rest."
+            })),
+            Err(m) => Err(format!("[restart_failed] The old editor was closed but the new one did not come up: {m}")),
+        }
+    }
+
+    /// A request to the editor. If the editor lost its GPU and stopped answering it is restarted once (at most
+    /// every ten minutes) instead of leaving every agent to time out; the call itself is not repeated, since
+    /// whatever it was doing may have half happened.
     async fn exchange(&self, op: &str, params: impl Serialize) -> Result<Value, String> {
-        let mut cmd = match serde_json::to_value(params) {
-            Ok(Value::Object(map)) => Value::Object(map),
+        let params = serde_json::to_value(params).map_err(|_| "Invalid parameters".to_string())?;
+        let first = self.exchange_once(op, params).await;
+        let Err(message) = &first else {
+            return first;
+        };
+        if !message.contains("[ui_not_responding]") || !restart::gpu_trouble_logged() {
+            return first;
+        }
+        {
+            let mut last = self.recovered.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                return first;
+            }
+            *last = Some(Instant::now());
+        }
+        // Make sure it is not merely busy with a heavy step.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        match self.exchange_once("status", json!({})).await {
+            Err(again) if again.contains("[ui_not_responding]") => {
+                bridge_log::server("the editor lost its GPU and no longer answers: restarting it");
+                match self.restart().await {
+                    Ok(_) => Err("[editor_restarted] The editor had lost its GPU and stopped answering, so it was restarted. Photos and edits are saved; jobs that were running are gone. Check what finished (list_photos or get_photo) and repeat the rest.".into()),
+                    Err(e) => Err(format!("{message} (the automatic restart failed: {e})")),
+                }
+            }
+            _ => first,
+        }
+    }
+
+    /// One request to the editor. Err carries a message ready to show the agent.
+    async fn exchange_once(&self, op: &str, params: Value) -> Result<Value, String> {
+        let mut cmd = match params {
+            Value::Object(map) => Value::Object(map),
             _ => return Err("Invalid parameters".into()),
         };
         cmd["op"] = json!(op);
@@ -877,27 +932,15 @@ impl Editor {
     async fn restart_editor(&self, Parameters(p): Parameters<Restart>) -> CallToolResult {
         let failure = |s: String| CallToolResult::error(vec![ContentBlock::text(s)]);
         if p.force != Some(true) {
-            match self.exchange("status", json!({})).await {
+            match self.exchange_once("status", json!({})).await {
                 Ok(_) => return failure("[editor_healthy] The editor answers, so there is nothing to restart. Pass force true to restart it anyway.".into()),
                 Err(m) if m.contains("[stock_rapidraw_open]") || m.contains("[editor_not_installed]") => return failure(m),
                 Err(_) => {}
             }
         }
-        let killed = match restart::kill_editor() {
-            Ok(k) => k,
-            Err(e) => return failure(format!("[restart_failed] {e}")),
-        };
-        bridge_log::server(&format!("restart_editor: editor closed={killed}"));
-        restart::clear_launch_lock();
-        let gpu_reset = restart::reset_gpu_backend();
-        // Give Windows a moment to drop the pipe, then let the normal launcher bring the editor back.
-        restart::wait_until(Duration::from_secs(15), || pipe_missing()).await;
-        match self.exchange("status", json!({})).await {
-            Ok(status) => CallToolResult::success(vec![ContentBlock::text(
-                json!({"restarted": true, "closed_old_editor": killed, "gpu_settings_reset": gpu_reset, "status": status,
-                       "note": "Photos and edits were saved as you went. Jobs that were running in the old editor are gone: check with list_photos or get_photo what finished and repeat the rest."}).to_string(),
-            )]),
-            Err(m) => failure(format!("[restart_failed] The old editor was closed but the new one did not come up: {m}")),
+        match self.restart().await {
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+            Err(m) => failure(m),
         }
     }
     #[tool(description = "Make a plan before working on a request that has several steps. Give the goal in your own words (and the folder); the server reads the folder and returns an ordered plan made of these tools, with the real numbers (photos, RAW+JPEG pairs, edits already there), time estimates, warnings and the limits of the tools. Call it first, tell the user the plan, then follow it.")]
