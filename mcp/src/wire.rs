@@ -13,7 +13,8 @@ pub const OPS: &[&str] = &[
     "undo", "redo", "preview", "list_masks", "add_mask", "update_mask", "delete_mask",
     "mask_overlay", "export", "cancel_export", "analyze", "transform", "auto_adjust", "set_tags",
     "list_presets", "apply_preset", "describe_adjustments", "list_folders", "select_dress",
-    "job_status", "cancel_job", "assess", "inventory", "select_skin",
+    "job_status", "cancel_job", "assess", "inventory", "select_skin", "look", "match_style",
+    "style_photo", "review_set",
 ];
 
 /// Version of the request/reply contract between the server and the editor bridge. A server sending a
@@ -34,10 +35,11 @@ pub fn is_immediate(op: &str) -> bool {
 /// job counts as overdue. A job that keeps reporting progress can take as long as it needs.
 pub fn op_timeout(op: &str) -> u64 {
     match op {
-        "export" | "select_dress" | "select_skin" => 900,
+        "export" | "select_dress" | "select_skin" | "match_style" => 900,
         "assess" => 600,
+        "style_photo" | "review_set" => 180,
         "add_mask" | "update_mask" => 600,
-        "preview" | "mask_overlay" | "analyze" => 90,
+        "preview" | "mask_overlay" | "analyze" | "look" => 90,
         "auto_adjust" | "apply_preset" => 90,
         _ => 60,
     }

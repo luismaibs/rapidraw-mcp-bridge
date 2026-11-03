@@ -29,6 +29,8 @@ pub struct Intents {
     pub trash: bool,
     pub rate: bool,
     pub style: bool,
+    /// The look is to be copied from a photo the user gives, not invented.
+    pub reference: bool,
     pub dress: bool,
     pub skin: bool,
     pub export: bool,
@@ -43,6 +45,7 @@ pub fn intents(goal: &str) -> Intents {
         trash: has(&g, &["papelera", "trash"]) || (removal && (blur || has(&g, &["las fotos", "the photos", "fotos malas"]))),
         rate: has(&g, &["estrella", "puntu", "calific", "rating", "rate ", "stars", "ordena", "mejor a", "best to"]),
         style: has(&g, &["cinemat", "estilo", "look", "edita", "editar", "retoc", "grading", "preset", "filmic", "profesional", " pro", "pro "]),
+        reference: has(&g, &["referencia", "reference", "se parezcan", "parecid", "como esta foto", "como la foto", "igual que la foto", "copia el estilo", "copy the look", "match the look", "same look as", "same style as", "estilo de esta foto", "estilo de la foto"]),
         dress: has(&g, &["vestido", "dress", "novia", "bride", "gown"]),
         skin: has(&g, &["piel", "skin", "tez ", "aclar"]),
         export: has(&g, &["export", "entreg", "deliver"]),
@@ -115,7 +118,23 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
             "check": "set_filter by rating shows the expected counts per star",
         }));
     }
-    if it.style {
+    if it.reference {
+        let secs = shots * 40;
+        total_s += secs;
+        steps.push(json!({
+            "id": "match",
+            "title": "Copy the look of the reference photo by photo, judging each one by eye",
+            "tools": ["analyze_reference", "compare_to_reference", "style_photo", "review_set", "preview_photo"],
+            "how": "The reference must be a file in an allowed folder (an image attached to the chat is not: copy it into the work folder, in a subfolder of its own, and say where). (1) analyze_reference: LOOK at the picture and think how it was made (how are its whites, its blacks, its greens, blues and skin: faded or deep, warm or cool, muted or rich) and tell the user the recipe in plain words. (2) For each photo: compare_to_reference to see it next to the reference with the measured whites, blacks and colour families; decide what THIS photo needs given its own light (flash at night is not golden hour; a bride in white is not a field), apply it with style_photo (global sliders, hsl per colour family, colorGrading, curves; reset true the first time), look at the picture and correct once or twice. Settings differ from photo to photo; a colour that dominates a photo but barely exists in the reference must be tamed. (3) review_set to judge the set as a gallery next to the reference and fix the photos that break it. Do not paste one photo's adjustments onto the others and do not use match_style for the style.",
+            "estimate": format!("{} (about 40 s per photo when judged one by one)", minutes(shots * 40)),
+            "check": "the sheet from review_set shows photos that belong with the reference and with each other: whites and blacks of the same kind, no colour shouting, nothing that looks like a filter",
+        }));
+        gaps.push("The look is judged by the agent photo by photo with the tools measuring whites, blacks and colour families; grain, vignette and halation of the reference are not measured (set them by eye). A night flash photo cannot be given golden-hour light: say so instead of forcing it.".into());
+        if edited > 0 {
+            warnings.push(format!("{edited} photos already carry edits; style_photo with reset true clears only the look (tone, colour, HSL, grading, curves) and keeps masks, crop and detail settings; without reset it merges."));
+        }
+    }
+    if it.style && !it.reference {
         let secs = 20 + shots / 2;
         total_s += secs;
         steps.push(json!({
@@ -260,6 +279,23 @@ mod tests {
     fn removing_blue_from_the_dress_is_not_a_request_to_trash_photos() {
         let it = intents("elimina los azules del vestido");
         assert!(it.dress && !it.trash && !it.cull, "{it:?}");
+    }
+
+    #[test]
+    fn copying_the_look_of_a_photo_plans_the_reference_workflow() {
+        let goal = "quiero que todas las fotos se parezcan a esta foto de referencia, con la misma luz y color, y que queden coherentes";
+        let it = intents(goal);
+        assert!(it.reference, "{it:?}");
+        let plan = build(goal, &inventory());
+        assert_eq!(ids(&plan), ["look", "match", "check"]);
+        let how = plan["steps"][1]["how"].as_str().unwrap();
+        assert!(how.contains("analyze_reference") && how.contains("style_photo") && how.contains("review_set"), "{how}");
+    }
+
+    #[test]
+    fn a_plain_style_request_does_not_ask_for_a_reference() {
+        let it = intents("edita todas las fotos con un estilo cinematografico");
+        assert!(it.style && !it.reference, "{it:?}");
     }
 
     #[test]

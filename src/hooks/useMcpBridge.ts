@@ -23,6 +23,8 @@ import { computeSortedLibrary } from './useSortedLibrary';
 import { debouncedSave, debouncedSetHistory, getOriginalAdjustments, useEditorActions, withRotation } from './useEditorActions';
 import { calculateCenteredCrop } from '../utils/cropUtils';
 import { aiFailures, getTransformAdjustments, useAiMasking } from './useAiMasking';
+import { Grade, Knob, Look, Mix, Targets, coherent, describeLook, lookNumbers, lookOf, spreadOf, targetFor } from './mcpLook';
+import { adviceFor, describePalette, paletteNumbers, paletteOf } from './mcpPalette';
 
 export interface McpHandlers {
   handleImageSelect: (path: string, openInEditor?: boolean) => Promise<void> | void;
@@ -595,6 +597,11 @@ const lumaGrid = (canvas: HTMLCanvasElement) => {
 // Photo quality measurement (assess_photos). Sharpness is the mean squared Laplacian of the luminance of
 // a 1200 px frame: the more fine detail, the higher. The values only compare photos measured the same way.
 // When faces are measured the frame is 2000 px, so a small face still has enough pixels to tell sharp from soft.
+// match_style measures renders of this size, and tries at most this many times per photo to reach its targets.
+const MATCH_SIDE = 480;
+const MATCH_ROUNDS = 7;
+// match_style never lets the lightest 5% of a photo go above this while brightening it.
+const HEADROOM = 238;
 const ASSESS_SIDE = 1200;
 const ASSESS_SIDE_FACES = 2000;
 // A camera (told apart by file type here) needs this many photos before it is ranked against its own kind;
@@ -1134,6 +1141,204 @@ export function useMcpBridge(handlers: McpHandlers) {
       editor().patchesSentToBackend.delete(subMaskId);
       await settle();
       return { found: true, prompt: used, ...report };
+    };
+
+    // Render at a small size and measure the look of what it shows (match_style).
+    const lookAt = async (path: string, adjustments: Adjustments, side: number): Promise<Look> => {
+      const bitmap = await render(path, adjustments, side);
+      const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, side);
+      bitmap.close();
+      const data = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, small.width, small.height).data;
+      return lookOf(data, small.width * small.height);
+    };
+
+    // A render with its measurements: the look (tone and colour casts) and the palette (whites, blacks, colour families).
+    const readAt = async (path: string, adjustments: Adjustments, side: number) => {
+      const bitmap = await render(path, adjustments, side);
+      const canvas = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, side);
+      bitmap.close();
+      const data = (canvas.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, canvas.width, canvas.height).data;
+      const pixels = canvas.width * canvas.height;
+      return { canvas, look: lookOf(data, pixels), palette: paletteOf(data, pixels) };
+    };
+
+    // The sliders that make up a look; style_photo reset clears these and leaves masks, crop and detail alone.
+    const lookResetPatch = () => {
+      const keys = ['exposure', 'brightness', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'temperature', 'tint', 'saturation', 'vibrance'];
+      const patch: Record<string, any> = {};
+      for (const k of keys) patch[k] = (INITIAL_ADJUSTMENTS as any)[k];
+      patch.hsl = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.hsl));
+      patch.colorGrading = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.colorGrading));
+      patch.curves = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.curves));
+      patch.pointCurves = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.pointCurves));
+      return patch;
+    };
+
+    // Photos laid out on one dark sheet with a short label each; the tools return it as one picture.
+    const contactSheet = async (items: Array<{ label: string; canvas: HTMLCanvasElement }>, bigCell?: number) => {
+      const cols = Math.min(4, items.length);
+      const cell = bigCell ?? (items.length <= 4 ? 360 : 300);
+      const rows = Math.ceil(items.length / cols);
+      const { canvas, ctx } = canvasFrom(cols * cell, rows * cell);
+      ctx.fillStyle = '#111';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      items.forEach((item, i) => {
+        const k = Math.min(cell / item.canvas.width, cell / item.canvas.height);
+        const w = item.canvas.width * k, h = item.canvas.height * k;
+        const x = (i % cols) * cell + (cell - w) / 2, y = Math.floor(i / cols) * cell + (cell - h) / 2;
+        ctx.drawImage(item.canvas, x, y, w, h);
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(x, y, 46, 16);
+        ctx.fillStyle = '#fff';
+        ctx.font = '12px sans-serif';
+        ctx.fillText(item.label.slice(0, 4), x + 4, y + 12);
+      });
+      return canvasJpeg(canvas);
+    };
+
+    // The sliders match_style owns, per family. A photo is measured with them at zero, so what the match produces
+    // does not depend on what a previous run left there and running it twice gives the same result.
+    const STYLE_FAMILIES = ['tone', 'color', 'grading', 'saturation'];
+    const withoutStyle = (adjustments: Adjustments, groups: Set<string>): Adjustments => {
+      const out: any = { ...adjustments };
+      const zero = (keys: string[]) => keys.forEach((k) => (out[k] = (INITIAL_ADJUSTMENTS as any)[k]));
+      if (groups.has('tone')) zero(['exposure', 'contrast', 'highlights', 'blacks']);
+      if (groups.has('color')) zero(['temperature', 'tint']);
+      if (groups.has('saturation')) zero(['saturation', 'vibrance']);
+      if (groups.has('grading')) {
+        const grading: any = adjustments.colorGrading ?? INITIAL_ADJUSTMENTS.colorGrading;
+        out.colorGrading = {
+          ...grading,
+          shadows: { ...grading.shadows, hue: 0, saturation: 0 },
+          highlights: { ...grading.highlights, hue: 0, saturation: 0 },
+        };
+      }
+      return out;
+    };
+
+    const brief = (look: Look | Targets) => {
+      const t = 'luma' in look
+        ? { p5: look.luma.p5, p50: look.luma.p50, p95: look.luma.p95, warm: look.mids[0], green: look.mids[1], saturation: look.saturation }
+        : { p5: look.p5, p50: look.p50, p95: look.p95, warm: look.mids[0], green: look.mids[1], saturation: look.saturation };
+      return {
+        shadows_p5: Math.round(t.p5),
+        brightness_p50: Math.round(t.p50),
+        highlights_p95: Math.round(t.p95),
+        warm: round1(t.warm),
+        green: round1(t.green),
+        saturation_pct: round1(t.saturation),
+      };
+    };
+
+    // Move one photo's sliders until its render reaches the targets; nothing is written to the photo here.
+    // The sliders respond to each other (brightness moves the highlights, contrast moves the blacks), so the work is
+    // staged: first exposure, contrast, colour and saturation, then the ends of the tonal range and the shadow and
+    // highlight colours. The best candidate of all rounds is kept, never just the last one.
+    const solveStyle = async (image: ImageFile, neutral: Adjustments, own: Look, target: Targets, groups: Set<string>) => {
+      const knobs = {
+        exposure: new Knob(0, -1.5, 1.5, 35, 0.5),
+        contrast: new Knob(0, -50, 50, 0.35, 12),
+        highlights: new Knob(0, -100, 30, 0.35, 20),
+        blacks: new Knob(0, -50, 50, 0.25, 12),
+        temperature: new Knob(0, -60, 60, 1.2, 10),
+        tint: new Knob(0, -60, 60, -0.8, 10),
+        saturation: new Knob(0, -60, 60, 0.25, 12),
+      };
+      const shadows = new Grade(0.08, 20);
+      const highlights = new Grade(0.15, 20);
+      const patchOf = () => {
+        const patch: Record<string, any> = {};
+        if (groups.has('tone')) {
+          patch.exposure = Math.round(knobs.exposure.value * 100) / 100;
+          patch.contrast = Math.round(knobs.contrast.value);
+          patch.highlights = Math.round(knobs.highlights.value);
+          patch.blacks = Math.round(knobs.blacks.value);
+        }
+        if (groups.has('color')) {
+          patch.temperature = Math.round(knobs.temperature.value);
+          patch.tint = Math.round(knobs.tint.value);
+        }
+        if (groups.has('saturation')) {
+          patch.saturation = Math.round(knobs.saturation.value);
+          patch.vibrance = Math.round(knobs.saturation.value * 0.5);
+        }
+        if (groups.has('grading')) {
+          patch.colorGrading = {
+            shadows: { hue: shadows.hue, saturation: shadows.saturation },
+            highlights: { hue: highlights.hue, saturation: highlights.saturation },
+          };
+        }
+        return patch;
+      };
+      // Each measured figure with the tolerance inside which it counts as reached. `below` means lower is fine too.
+      const errors = (look: Look) => {
+        const e: Array<{ name: string; got: number; want: number; tol: number; below?: boolean }> = [];
+        const add = (name: string, got: number, want: number, tol: number, below = false) => e.push({ name, got, want, tol, below });
+        if (groups.has('tone')) {
+          add('brightness', look.luma.p50, target.p50, 4);
+          add('contrast', look.luma.p75 - look.luma.p25, target.p75 - target.p25, 8);
+          // The ends only count when they are worse than the target: a highlight below it, or blacks deeper than it, is fine.
+          add('highlights', look.luma.p95, target.p95, 6, true);
+          add('blacks', look.luma.p5, target.p5, 6, true);
+        }
+        if (groups.has('color')) {
+          add('warmth', look.mids[0], target.mids[0], 3);
+          add('green-magenta', look.mids[1], target.mids[1], 2.5);
+        }
+        if (groups.has('saturation')) add('saturation', look.saturation, target.saturation, 3);
+        if (groups.has('grading')) {
+          add('shadow tint warm', look.shadows[0] - look.mids[0], target.dShadows[0], 4);
+          add('shadow tint green', look.shadows[1] - look.mids[1], target.dShadows[1], 4);
+          add('highlight tint warm', look.highlights[0] - look.mids[0], target.dHighlights[0], 4);
+          add('highlight tint green', look.highlights[1] - look.mids[1], target.dHighlights[1], 4);
+        }
+        return e;
+      };
+      const miss = (x: { got: number; want: number; below?: boolean }) => {
+        const d = x.got - x.want;
+        return x.below ? Math.max(0, d) : Math.abs(d);
+      };
+      let look = own;
+      let best: { patch: Record<string, any>; look: Look; score: number } | null = null;
+      let rounds = 0;
+      for (;;) {
+        const patch = patchOf();
+        look = await lookAt(image.path, deepMerge(neutral, patch), MATCH_SIDE);
+        rounds++;
+        const e = errors(look);
+        const score = e.reduce((sum, x) => sum + Math.min(3, miss(x) / x.tol), 0);
+        if (!best || score < best.score) best = { patch, look, score };
+        if (e.every((x) => miss(x) <= x.tol) || rounds >= MATCH_ROUNDS) break;
+        // Exposure first. When the highlights are about to clip, the middle gives way: a flash photo of a dark room is
+        // brightened only as far as its highlights allow. The other sliders only learn how they respond while
+        // exposure is barely moving, because a big exposure step changes every figure at once.
+        const late = rounds >= 3;
+        const before = knobs.exposure.value;
+        if (groups.has('tone')) {
+          const over = look.luma.p95 - HEADROOM;
+          knobs.exposure.step(look.luma.p50, over > 0 ? Math.min(target.p50, look.luma.p50 - over * 0.8) : target.p50);
+        }
+        const calm = Math.abs(knobs.exposure.value - before) < 0.15;
+        if (groups.has('tone')) {
+          knobs.contrast.step(look.luma.p75 - look.luma.p25, target.p75 - target.p25, 0.5, calm);
+          if (late) {
+            if (look.luma.p95 > target.p95 + 6) knobs.highlights.step(look.luma.p95, target.p95, 0.6, calm);
+            if (look.luma.p5 > target.p5 + 6) knobs.blacks.step(look.luma.p5, target.p5, 0.5, calm);
+          }
+        }
+        if (groups.has('color')) {
+          knobs.temperature.step(look.mids[0], target.mids[0], 0.65, calm);
+          knobs.tint.step(look.mids[1], target.mids[1], 0.65, calm);
+        }
+        if (groups.has('saturation')) knobs.saturation.step(look.saturation, target.saturation, 0.65, calm);
+        if (groups.has('grading') && late) {
+          shadows.step([look.shadows[0] - look.mids[0], look.shadows[1] - look.mids[1]], target.dShadows);
+          highlights.step([look.highlights[0] - look.mids[0], look.highlights[1] - look.mids[1]], target.dHighlights);
+        }
+      }
+      const chosen = best!;
+      const missed = errors(chosen.look).filter((x) => miss(x) > 2 * x.tol);
+      return { patch: chosen.patch, look: chosen.look, rounds, missed: missed.map((x) => `${x.name} ${round1(x.got)} against a target of ${round1(x.want)}`) };
     };
 
     // Inside of a mask as the render shows it: mean colour, luminance and saturation (what analyze_photo reports).
@@ -1884,27 +2089,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             }
             job?.report({ done: results.length, total: paths.length, last: label }, results);
           }
-          let jpeg: string | undefined;
-          if (sheet.length) {
-            const cols = Math.min(4, sheet.length);
-            const cell = sheet.length <= 4 ? 360 : 300;
-            const rows = Math.ceil(sheet.length / cols);
-            const { canvas, ctx } = canvasFrom(cols * cell, rows * cell);
-            ctx.fillStyle = '#111';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            sheet.forEach((item, i) => {
-              const k = Math.min(cell / item.canvas.width, cell / item.canvas.height);
-              const w = item.canvas.width * k, h = item.canvas.height * k;
-              const x = (i % cols) * cell + (cell - w) / 2, y = Math.floor(i / cols) * cell + (cell - h) / 2;
-              ctx.drawImage(item.canvas, x, y, w, h);
-              ctx.fillStyle = 'rgba(0,0,0,0.6)';
-              ctx.fillRect(x, y, 46, 16);
-              ctx.fillStyle = '#fff';
-              ctx.font = '12px sans-serif';
-              ctx.fillText(item.label.slice(0, 4), x + 4, y + 12);
-            });
-            jpeg = await canvasJpeg(canvas);
-          }
+          const jpeg = sheet.length ? await contactSheet(sheet) : undefined;
           return {
             photos: paths.length,
             done: results.filter((r) => r.ok).length,
@@ -1912,6 +2097,223 @@ export function useMcpBridge(handlers: McpHandlers) {
             ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
             results,
             ...(jpeg ? { jpeg } : {}),
+          };
+        }
+
+        case 'look': {
+          const reference = typeof args.reference === 'string' ? args.reference : '';
+          if (!reference) fail('reference must name an image');
+          const adjustments = await adjustmentsFor(reference);
+          const bitmap = await render(reference, adjustments, 640);
+          const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, MATCH_SIDE);
+          const smallData = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, small.width, small.height).data;
+          const look = lookOf(smallData, small.width * small.height);
+          const palette = paletteOf(smallData, small.width * small.height);
+          const { canvas, ctx } = canvasFrom(bitmap.width, bitmap.height);
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+          return {
+            reference: relPath(root, reference),
+            palette: paletteNumbers(palette),
+            palette_in_words: describePalette(palette),
+            tone: { ...lookNumbers(look), description: describeLook(look) },
+            how_to_read:
+              'LOOK AT THE PICTURE FIRST, then use the numbers. palette is what makes a grade: whites and blacks are measured on near-neutral pixels, so their cast is the cast of the light and of the grade, not of the objects. cast is [warm, green]: warm is red minus blue (positive orange, negative blue), green is green above the red-blue average (negative magenta). colours lists each colour family the editor can adjust (reds, oranges, yellows, greens, aquas, blues, purples, magentas): share of the coloured area, saturation, luminance and average hue in degrees. tone.cast per zone reads the objects too (a field makes the midtones green), so do not copy it. Read how the reference was made, write the recipe in photographic terms, then work photo by photo with compare_to_reference and style_photo.',
+            jpeg: await canvasJpeg(canvas),
+          };
+        }
+
+        case 'style_photo': {
+          const reference = typeof args.reference === 'string' ? args.reference : '';
+          if (!reference) fail('reference must name the image whose look is copied');
+          const image = entryFor(args.path);
+          const wantsChange = isPlainObject(args.patch) || args.reset === true;
+          if (args.patch !== undefined && !isPlainObject(args.patch)) fail('patch must be an object of adjustments');
+          const ref = await readAt(reference, await adjustmentsFor(reference), MATCH_SIDE);
+          const before = await readAt(image.path, await adjustmentsFor(image.path), MATCH_SIDE);
+          let after = before;
+          let saved: Record<string, unknown> | undefined;
+          if (wantsChange) {
+            await handle('open_photo', { path: image.path, root, roots: args.roots });
+            const merged = deepMerge(args.reset === true ? lookResetPatch() : {}, isPlainObject(args.patch) ? args.patch : {});
+            if (Object.keys(merged).length === 0) fail('nothing to apply');
+            saved = (await handle('set_adjustments', { path: image.path, root, roots: args.roots, patch: merged })) as Record<string, unknown>;
+            after = await readAt(image.path, editor().adjustments, MATCH_SIDE);
+          }
+          const items = [{ label: 'REF', canvas: ref.canvas }];
+          if (wantsChange) items.push({ label: 'BEF', canvas: before.canvas });
+          items.push({ label: wantsChange ? 'AFT' : 'NOW', canvas: after.canvas });
+          return {
+            path: relPath(root, image.path),
+            reference: relPath(root, reference),
+            ...(wantsChange ? { applied: { reset: args.reset === true, patch: args.patch ?? {}, saved: saved?.saved === true, ...(saved?.clamped ? { clamped: saved.clamped } : {}), ...(saved?.save_problem ? { problem: saved.save_problem } : {}) } } : {}),
+            reference_palette: paletteNumbers(ref.palette),
+            ...(wantsChange ? { before_palette: paletteNumbers(before.palette) } : {}),
+            palette: paletteNumbers(after.palette),
+            tone: { reference: lookNumbers(ref.look), photo: lookNumbers(after.look) },
+            to_get_closer: adviceFor(after.palette, ref.palette),
+            how_to_read:
+              'The picture shows the reference, then (after a change) the photo before, then the photo now. Judge it by eye as a photographer would: do the whites and blacks feel like the reference, are the colours as pleasant, does it still look like a natural photo of this scene and this light and not a filter? to_get_closer lists measured differences as suggestions, not orders: some do not apply to this photo (a night flash photo is not golden hour). Hue sliders: check the direction in the picture.',
+            jpeg: await contactSheet(items, 480),
+          };
+        }
+
+        case 'review_set': {
+          const paths: string[] = args.paths;
+          if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
+          if (paths.length > 24) fail('Too many photos for one sheet (max 24)');
+          const reference = typeof args.reference === 'string' ? args.reference : '';
+          if (!reference) fail('reference must name the image whose look is copied');
+          const ref = await readAt(reference, await adjustmentsFor(reference), 360);
+          const sheet = [{ label: 'REF', canvas: ref.canvas }];
+          const rows: Args[] = [];
+          const looks: Look[] = [];
+          for (const [n, p] of paths.entries()) {
+            const image = entryFor(p);
+            const now = await readAt(image.path, await adjustmentsFor(image.path), 360);
+            sheet.push({ label: String(n + 1), canvas: now.canvas });
+            looks.push(now.look);
+            rows.push({
+              n: n + 1,
+              path: relPath(root, image.path),
+              whites: now.palette.whites ? { level: now.palette.whites.level, cast: now.palette.whites.cast } : null,
+              blacks: now.palette.blacks ? { level: now.palette.blacks.level, cast: now.palette.blacks.cast } : null,
+              brightness_p50: now.look.luma.p50,
+              saturation_pct: round1(now.look.saturation),
+              greens_saturation_pct: now.palette.bands.greens?.sat ?? null,
+            });
+          }
+          return {
+            reference: relPath(root, reference),
+            reference_palette: paletteNumbers(ref.palette),
+            photos: rows,
+            consistency: spreadOf(looks),
+            how_to_read: 'One sheet: the reference first, then each photo as it is now, numbered like photos. Look for photos that break the set: whites or blacks of another colour, a colour that stands out, one much brighter or darker than its neighbours of the same scene. Fix those with style_photo.',
+            jpeg: await contactSheet(sheet, paths.length <= 6 ? 400 : paths.length <= 12 ? 320 : 280),
+          };
+        }
+
+        case 'match_style': {
+          const paths: string[] = args.paths;
+          if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
+          if (paths.length > 60) fail('Too many photos in one call (max 60)');
+          const reference: string = typeof args.reference === 'string' ? args.reference : '';
+          if (!reference) fail('reference must name the image whose look is copied');
+          const unit = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback);
+          const strength = unit(args.strength, 0.8);
+          const mixing = unit(args.coherence, 0.5);
+          // The mechanical copy is only trusted for tone: colour taken from a picture's averages follows its subject.
+          const asked: unknown[] = Array.isArray(args.what) && args.what.length ? args.what : ['tone'];
+          const groups = new Set(asked.filter((g): g is string => typeof g === 'string' && STYLE_FAMILIES.includes(g)));
+          if (groups.size === 0) fail(`what must name some of: ${STYLE_FAMILIES.join(', ')}`);
+          const dryRun = args.dry_run === true;
+          const inner: JobCtx | undefined = job && { ...job, report: () => {} };
+
+          const refAdjustments = await adjustmentsFor(reference);
+          const refLook = await lookAt(reference, refAdjustments, MATCH_SIDE);
+          const mix: Mix = {
+            tone: groups.has('tone') ? strength : 0,
+            color: groups.has('color') ? strength : 0,
+            grading: groups.has('grading') ? strength * 0.5 : 0,
+            saturation: groups.has('saturation') ? strength : 0,
+          };
+
+          // First every photo is measured as it is (with the sliders this tool owns at zero), so the targets and
+          // the coherence pull can be decided on the whole set before any photo is changed.
+          type Item = { path: string; label: string; image: ImageFile; neutral: Adjustments; own: Look };
+          const items: Item[] = [];
+          const results: Args[] = [];
+          let stopped = false;
+          for (const p of paths) {
+            if (job?.stopped()) {
+              stopped = true;
+              break;
+            }
+            const label = relPath(root, p);
+            try {
+              const image = entryFor(p);
+              const neutral = withoutStyle(await adjustmentsFor(image.path), groups);
+              items.push({ path: p, label, image, neutral, own: await lookAt(image.path, neutral, MATCH_SIDE) });
+            } catch (e) {
+              results.push({ path: label, ok: false, error: e instanceof Error ? e.message : String(e) });
+            }
+            job?.report({ phase: 'measuring', done: items.length + results.length, total: paths.length, last: label });
+          }
+          const targets = coherent(items.map((it) => targetFor(it.own, refLook, mix)), mixing);
+
+          const afters: Look[] = [];
+          const sheet: Array<{ label: string; canvas: HTMLCanvasElement }> = [];
+          const wantSheet = args.preview === true && items.length <= 24;
+          if (wantSheet) {
+            const bitmap = await render(reference, refAdjustments, 360);
+            const { canvas, ctx } = canvasFrom(bitmap.width, bitmap.height);
+            ctx.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            sheet.push({ label: 'REF', canvas });
+          }
+          let applied = 0;
+          for (let n = 0; n < items.length && !stopped; n++) {
+            if (job?.stopped()) {
+              stopped = true;
+              break;
+            }
+            const it = items[n];
+            try {
+              const solved = await solveStyle(it.image, it.neutral, it.own, targets[n], groups);
+              const row: Args = {
+                path: it.label,
+                ok: true,
+                before: brief(it.own),
+                target: brief(targets[n]),
+                after: brief(solved.look),
+                adjustments: solved.patch,
+                rounds: solved.rounds,
+              };
+              const warnings: string[] = [];
+              if (solved.missed.length) warnings.push(`target not reached: ${solved.missed.join('; ')} (the light of this photo is too far from the reference, or a slider ran out of range)`);
+              if (solved.look.luma.p95 >= 252) warnings.push('highlights close to clipping');
+              if (!dryRun) {
+                await handle('open_photo', { path: it.path, root, roots: args.roots }, inner);
+                const set: any = await handle('set_adjustments', { path: it.path, root, roots: args.roots, patch: solved.patch }, inner);
+                row.saved = set.saved === true;
+                if (set.saved !== true) warnings.push(`not saved: ${set.save_problem ?? 'the sidecar does not show the change'}`);
+                else applied++;
+              }
+              if (warnings.length) row.warning = warnings.join('; ');
+              results.push(row);
+              afters.push(solved.look);
+              if (wantSheet) {
+                const bitmap = await render(it.image.path, deepMerge(it.neutral, solved.patch), 360);
+                const { canvas, ctx } = canvasFrom(bitmap.width, bitmap.height);
+                ctx.drawImage(bitmap, 0, 0);
+                bitmap.close();
+                sheet.push({ label: String(n + 1), canvas });
+              }
+            } catch (e) {
+              results.push({ path: it.label, ok: false, error: e instanceof Error ? e.message : String(e) });
+            }
+            job?.report({ phase: 'matching', done: results.length, total: paths.length, last: it.label }, results.slice(-3));
+          }
+          const ok = results.filter((r) => r.ok);
+          const jpeg = sheet.length > 1 ? await contactSheet(sheet) : undefined;
+          return {
+            reference: relPath(root, reference),
+            reference_look: brief(refLook),
+            reference_description: describeLook(refLook),
+            settings: { strength, coherence: mixing, what: [...groups], dry_run: dryRun },
+            photos: paths.length,
+            done: ok.length,
+            ...(dryRun ? { would_change: ok.length } : { saved: applied }),
+            failed: results.filter((r) => !r.ok).length,
+            ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
+            // How much the set agrees: standard deviation of the figures that make a gallery consistent.
+            consistency: afters.length > 1
+              ? { before: spreadOf(items.map((it) => it.own)), after: spreadOf(afters), note: 'lower is more consistent; brightness is in levels (0-255), warmth and green in colour units, saturation in points' }
+              : undefined,
+            results,
+            ...(jpeg ? { jpeg } : {}),
+            how_to_read:
+              'Each photo is moved toward the reference but only as far as its own light allows (a dark room is not turned into daylight), and every target is then pulled toward the average of the set by coherence. before/target/after use: shadows_p5, brightness_p50, highlights_p95 (0-255), warm (red minus blue), green and saturation_pct. A warning says which figure could not be reached.',
           };
         }
 

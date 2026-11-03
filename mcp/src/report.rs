@@ -15,7 +15,7 @@ const MAX_ROWS: usize = 400;
 const MAX_DETAIL: usize = 300;
 const SLOW_S: u64 = 45;
 /// Bulk or hard-to-undo operations that should follow plan_task.
-const BULK: &[&str] = &["trash", "select_dress", "select_skin", "export", "assess"];
+const BULK: &[&str] = &["trash", "select_dress", "select_skin", "export", "assess", "match_style"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {

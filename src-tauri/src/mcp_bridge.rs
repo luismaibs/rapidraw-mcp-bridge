@@ -352,6 +352,11 @@ async fn dispatch(
         args.insert("path".into(), json!(guard::display(&file)?));
         sources.push(file);
     }
+    // The image whose look is copied: read only, but it must sit in an allowed folder like everything else.
+    if let Some(v) = args.get("reference").and_then(Value::as_str) {
+        let file = guard::file(roots, v)?;
+        args.insert("reference".into(), json!(guard::display(&file)?));
+    }
     if let Some(list) = args.get("paths") {
         let list = list
             .as_array()

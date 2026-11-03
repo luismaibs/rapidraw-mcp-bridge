@@ -326,6 +326,79 @@ struct SelectSkin {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = flatten_schema)]
+struct Reference {
+    /// Image whose look is to be copied: a file inside an allowed folder (a chat attachment is not a file the
+    /// editor can read; copy it into the work folder first). A finished JPEG works best.
+    reference: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct CompareToReference {
+    /// The photo to compare, from the open folder.
+    path: String,
+    /// The reference image, inside an allowed folder.
+    reference: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct StylePhoto {
+    /// The photo to restyle, from the open folder.
+    path: String,
+    /// The reference image, inside an allowed folder.
+    reference: String,
+    /// Adjustments to apply, merged like set_adjustments: exposure, contrast, highlights, shadows, whites, blacks,
+    /// temperature, tint, saturation, vibrance, hsl {reds..magentas: {hue, saturation, luminance}},
+    /// colorGrading {shadows|midtones|highlights|global: {hue, saturation, luminance}, balance, blending},
+    /// curves {luma|red|green|blue: [{x, y}]} (x and y 0-255; raise the first luma point's y for faded blacks).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch: Option<Value>,
+    /// First clear the look (tone, colour, HSL, grading, curves) back to neutral, so the patch is the whole look of this photo. Masks, crop and detail settings stay. Default false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct ReviewSet {
+    /// The reference image, inside an allowed folder.
+    reference: String,
+    /// The photos to review (max 24), from the open folder.
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct MatchStyle {
+    /// Image whose look is to be copied, inside an allowed folder (see analyze_reference).
+    reference: String,
+    /// Photos to restyle, one after another (max 60), all from the open folder. Give the whole set to get a consistent gallery.
+    paths: Vec<String>,
+    /// How far each photo moves toward the reference, 0-1 (default 0.8). Every photo keeps its own light: a dark room is not turned into daylight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strength: Option<f64>,
+    /// How much the photos are pulled toward each other, 0-1 (default 0.5). 0 respects each photo's own light, 1 gives all the same look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coherence: Option<f64>,
+    /// What to copy, any of: tone (brightness, contrast, highlights, blacks), color (warmth and tint), grading (shadow and highlight colours), saturation. Default all four.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    what: Option<Vec<String>>,
+    /// Measure and report what would change without touching any photo (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+    /// Also return one contact sheet with the reference first and the result of each photo, for up to 24 photos.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
 struct UpdateMask {
     path: String,
     mask_id: String,
@@ -790,10 +863,15 @@ impl Editor {
 
     async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
         match self.exchange(op, params).await {
+            // An editor opened before this operation existed does not know it; the protocol number did not change
+            // on purpose, so everything else keeps working with that editor.
+            Err(message) if message == "Unknown operation" && matches!(op, "look" | "match_style" | "style_photo" | "review_set") => CallToolResult::error(vec![ContentBlock::text(
+                "[editor_outdated] The open editor was started before this tool existed. Everything else works; to use this one, ask the user to close and reopen MCP RapidRAW when it suits them (do not restart it yourself).",
+            )]),
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
             Ok(mut v) => {
                 // Work that is hard to undo or takes long should follow a plan; say so once instead of refusing.
-                if matches!(op, "trash" | "select_dress" | "export" | "assess")
+                if matches!(op, "trash" | "select_dress" | "export" | "assess" | "match_style")
                     && v.get("job").is_none()
                     && !self.planned.load(Ordering::Relaxed)
                     && let Some(map) = v.as_object_mut()
@@ -913,6 +991,26 @@ impl Editor {
     async fn select_skin(&self, Parameters(p): Parameters<SelectSkin>) -> CallToolResult {
         self.run("select_skin", p).await
     }
+    #[tool(description = "Read a reference image the way a photographer does, and see it: how its WHITES are made (level and colour cast, measured on near-neutral pixels so the cast of the light and of the grade shows, not the colour of objects), how its BLACKS are made (lifted and faded, or deep; their tint), and how each colour family behaves (reds, oranges, yellows, greens, aquas, blues, purples, magentas: share of the picture, saturation, luminance, average hue), plus overall tone, as numbers and in words, and the picture itself as the editor renders it. LOOK AT THE PICTURE and think how it was made before reading the numbers, then write the recipe in photographic terms and tell the user. Then work photo by photo with compare_to_reference and style_photo. The reference must be a file inside an allowed folder: an image attached to the chat is not a file the editor can read, so copy it into the work folder first.")]
+    async fn analyze_reference(&self, Parameters(p): Parameters<Reference>) -> CallToolResult {
+        self.run("look", p).await
+    }
+    #[tool(description = "Put a photo next to the reference and read what differs, as a photographer would. Returns ONE picture (reference, then the photo as it is now) and the measured palette of both: whites (level, cast), blacks (level, cast) and each colour family (share, saturation, luminance, hue), plus to_get_closer: measured differences turned into suggestions in the editor's own controls (for example: greens are 62% saturated against the reference's 34%, lower greens saturation about -40). The suggestions are not orders: look at the picture and decide what suits THIS photo's light and subject. Changes nothing.")]
+    async fn compare_to_reference(&self, Parameters(p): Parameters<CompareToReference>) -> CallToolResult {
+        self.run("style_photo", p).await
+    }
+    #[tool(description = "Restyle ONE photo toward the reference and see the result at once: opens the photo, optionally clears its look (reset), applies your patch (global adjustments, hsl per colour family, colorGrading, curves), saves it, and returns ONE picture (reference, the photo before, the photo after) with the measured palette before and after and what still differs. This is the main tool: decide each photo's settings yourself from what you see (its light, its whites, its skin, its colours), apply, look at the picture, and correct once or twice until it feels like the reference without looking like a filter. Different photos get different settings. Do not paste one patch to all.")]
+    async fn style_photo(&self, Parameters(p): Parameters<StylePhoto>) -> CallToolResult {
+        self.run("style_photo", p).await
+    }
+    #[tool(description = "One sheet with the reference first and then up to 24 photos as they are now, numbered, plus per-photo whites, blacks, brightness and green saturation and the spread of brightness, warmth and saturation across the set. Use it after styling to judge the set as a gallery: find the photos that break it and fix them with style_photo. Changes nothing.")]
+    async fn review_set(&self, Parameters(p): Parameters<ReviewSet>) -> CallToolResult {
+        self.run("review_set", p).await
+    }
+    #[tool(description = "EXPERIMENTAL mechanical pass, not a faithful style: moves the TONE of many photos (brightness, contrast, highlights, blacks) toward a reference in a closed loop and pulls the set toward each other. It does not understand whites, colours or the light of each scene, and colour taken from averages follows the subject (a green field makes every photo green), so colour families are off unless asked for with what. For a faithful style do not use it as the main tool: use analyze_reference, compare_to_reference and style_photo photo by photo. Use dry_run first; a long job, follow it with job_status.")]
+    async fn match_style(&self, Parameters(p): Parameters<MatchStyle>) -> CallToolResult {
+        self.run("match_style", p).await
+    }
     #[tool(description = "Edit a mask: its local adjustments, name, strength, invert, visibility, or its components (change mode, add brush/eraser strokes to refine, adjust geometry).")]
     async fn update_mask(&self, Parameters(p): Parameters<UpdateMask>) -> CallToolResult {
         self.run("update_mask", p).await
@@ -1023,7 +1121,9 @@ impl ServerHandler for Editor {
              Workflow: list_folders, open_folder, list_photos, open_photo, preview_photo, set_adjustments or add_mask, \
              preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
              undo if worse, export_photos when done. Never edit without checking the result. \
-             For a request with several steps, call plan_task first, tell the user the plan, then follow it. To cull or rank many photos use assess_photos instead of judging each by eye. Long operations (export_photos, select_dress, assess_photos, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
+             For a request with several steps, call plan_task first, tell the user the plan, then follow it. To cull or rank many photos use assess_photos instead of judging each by eye. \
+             To give photos the look of a reference image, work like a photographer, not like a filter: (1) analyze_reference and LOOK at the picture: how are its whites, its blacks, its greens, blues and skin; tell the user the recipe. (2) For each photo: compare_to_reference, look at the picture next to the reference, decide what THIS photo needs given its own light (flash at night is not golden hour), apply it with style_photo (global sliders, hsl per colour family, colorGrading, curves), look at the result and correct once or twice. Different photos get different settings; a colour that dominates a photo but barely exists in the reference (green bushes, a coloured wall) must be tamed. (3) review_set to judge the whole set next to the reference and fix the photos that break it. Do not paste one photo's adjustments onto others and do not rely on match_style for the style. \
+             Long operations (export_photos, select_dress, select_skin, match_style, assess_photos, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
              not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result; wait_s holds the answer until it finishes, so there is no need to sleep), \
              stop it with cancel_job, and never repeat the call, which would queue the same work twice. status shows what the editor is running. \
              The editor may be the user's own session, open and in use right now: never close, restart or reopen it on your own, and do not open another folder or change the active photo unless asked. \

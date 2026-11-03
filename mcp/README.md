@@ -205,7 +205,33 @@ loaded" are retried before a photo is given up on.
 Previews and analyses are rendered at the size that was asked for, not at full resolution and shrunk afterwards: a
 24 MP frame processed whole costs hundreds of MB of GPU memory, and repeating that is what exhausted it.
 
-## Tools (42)
+## Copying the look of a reference photo
+
+A look is copied the way a photographer does it: by understanding how the reference was made and then judging each
+photo by eye. Averages of a picture follow its subject (a field makes every photo green), so a mechanical filter
+makes a bad style; the tools below give the agent objective readings and the means to apply and re-check one photo
+at a time.
+
+- `analyze_reference {reference}`: the reference as a picture plus its palette. Whites and blacks are measured on
+  near-neutral pixels (level and colour cast: the cast of the light and the grade, not of the objects) and every colour
+  family the editor can adjust (reds ... magentas) with its share of the picture, saturation, luminance and hue.
+  The reference must be a file inside an allowed folder (a chat attachment is not one: copy it into the work folder).
+- `compare_to_reference {path, reference}`: one picture (reference, the photo now), both palettes, and
+  `to_get_closer`: the measured differences as suggestions in the editor's controls (for example "greens 62% saturated
+  against the reference's 34%: saturation about -40"; "this colour is 40% of the photo and almost absent from the
+  reference: tame it"). Suggestions, not orders; changes nothing.
+- `style_photo {path, reference, patch, reset}`: opens the photo, optionally clears its look (tone, colour, HSL,
+  grading, curves; masks, crop and detail stay), applies the patch (global sliders, `hsl`, `colorGrading`, `curves`),
+  saves it and returns one picture (reference, before, after) with both palettes. Each photo gets its own settings.
+- `review_set {reference, paths}`: one numbered sheet of up to 24 photos next to the reference, with whites, blacks,
+  brightness and green saturation per photo and the spread across the set, to judge the gallery.
+- `match_style` is an experimental mechanical pass on tone only (colour families are off unless asked for): it does not
+  understand whites or the light of each scene. Do not use it as the style.
+
+Not measured: grain, vignette and halation. The protocol number did not change: an editor opened before these tools
+existed answers `[editor_outdated]` for them and works as before for everything else until it is reopened.
+
+## Tools (47)
 
 Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
 `get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
@@ -219,6 +245,7 @@ once), `update_mask`, `delete_mask`,
 `mask_overlay`.
 Output: `export_photos`, `cancel_export`.
 Jobs: `job_status`, `cancel_job`.
+Look: `analyze_reference`, `compare_to_reference`, `style_photo`, `review_set` (copy a reference look photo by photo), `match_style` (experimental, tone only).
 Planning and recovery: `plan_task`, `assess_photos`, `restart_editor`.
 
 ## Checks
@@ -226,7 +253,7 @@ Planning and recovery: `plan_task`, `assess_photos`, `restart_editor`.
 ```powershell
 .\target\debug\rapidraw-mcp.exe --doctor   # what is wrong and what to do (never starts or changes anything)
 cargo test                 # scheduling of the bridge (queue, jobs, cancel, reload) against a fake editor
-python smoke.py            # handshake, 42 tools, disconnected error path
+python smoke.py            # handshake, 47 tools, disconnected error path
 python smoke.py --live     # full integrated suite against the running editor
 python stress.py raw-copias  # 4 parallel clients, no crossed responses
 python repro.py verify     # saved is real; ranges; paste/reset confirmed (also: busy abandon queue reload jobs)
