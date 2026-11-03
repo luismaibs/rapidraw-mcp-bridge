@@ -999,7 +999,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           data = readData();
           const failure = aiFailures.get(subMaskId);
           // Too little free memory is transient: wait a moment and ask again before giving up on the photo.
-          if (data || !failure || !/memor|8007000E/i.test(failure) || attempts >= 2) break;
+          if (data || !failure || !/memor|8007000E|bad alloc|No original image loaded/i.test(failure) || attempts >= 2) break;
           attempts++;
           note(`dress segmentation hit a memory error, retry ${attempts}`);
           await sleep(4000);
@@ -1064,6 +1064,40 @@ export function useMcpBridge(handlers: McpHandlers) {
       editor().patchesSentToBackend.delete(subMaskId);
       await settle();
       return { found: true, prompt: used, ...report };
+    };
+
+    // Inside of a mask as the render shows it: mean colour, luminance and saturation (what analyze_photo reports).
+    const measureMask = async (path: string, maskId: string) => {
+      const { base, overlay } = await overlayParts(path, maskId, 400);
+      const rep: any = maskReport(base, overlay);
+      base.close();
+      overlay?.close();
+      return rep.inside_mask as { mean_rgb?: number[]; luminance?: { mean: number }; saturation_pct?: number; warm_minus_cool?: number } | undefined;
+    };
+
+    // neutral_white: nudge the dress mask's temperature and tint until its inside measures neutral.
+    const neutralizeDress = async (path: string, maskId: string, root: string, roots: string[], inner?: JobCtx) => {
+      const own = (findMask(maskId).adjustments ?? {}) as any;
+      let temperature: number = own.temperature ?? 0;
+      let tint: number = own.tint ?? 0;
+      let tintGain = 0.4;
+      let previousGreen: number | undefined;
+      const measured: Array<{ r: number; g: number; b: number }> = [];
+      for (let i = 0; i < 3; i++) {
+        const inside = await measureMask(path, maskId);
+        const rgb = inside?.mean_rgb;
+        if (!rgb) break;
+        const [r, g, b] = rgb;
+        const warm = r - b, green = g - (r + b) / 2;
+        measured.push({ r: Math.round(r), g: Math.round(g), b: Math.round(b) });
+        if (Math.abs(warm) <= 5 && Math.abs(green) <= 5) break;
+        if (previousGreen !== undefined && Math.abs(green) > Math.abs(previousGreen)) tintGain = -tintGain; // wrong direction: flip once
+        previousGreen = green;
+        temperature = Math.max(-100, Math.min(100, temperature - warm * 0.4));
+        tint = Math.max(-100, Math.min(100, tint + green * tintGain));
+        await handle('update_mask', { path, root, roots, mask_id: maskId, adjustments: { temperature: Math.round(temperature), tint: Math.round(tint) } }, inner);
+      }
+      return { temperature: Math.round(temperature), tint: Math.round(tint), measured };
     };
 
     // Measure one photo for assess_photos. With faces it is opened in the editor (the face model works on the
@@ -1261,7 +1295,17 @@ export function useMcpBridge(handlers: McpHandlers) {
             note(`open_photo OUT OF SYNC ${relPath(root, image.path)}: ${outOfSync}`);
             fail(`The photo opened but ${outOfSync}; do not edit it yet. Call open_photo again.`);
           }
-          return { ...summary(root, image), width: s.width, height: s.height, revision: revisionOf(editor().adjustments) };
+          // A RAW whose only readable image is its embedded thumbnail (160x120) opens without an error.
+          const previewOnly = s.isRaw && Math.max(s.width, s.height) < 800;
+          return {
+            ...summary(root, image),
+            width: s.width,
+            height: s.height,
+            revision: revisionOf(editor().adjustments),
+            ...(previewOnly
+              ? { preview_only: true, warning: `The file decoded to only a ${s.width}x${s.height} preview: it is damaged or has no full image. Edits and exports of it would be tiny; do not rate it by its look.` }
+              : {}),
+          };
         }
 
         case 'get_photo': {
@@ -1354,7 +1398,12 @@ export function useMcpBridge(handlers: McpHandlers) {
           }
           h.handlePasteAdjustments(targets);
           const files = await confirmSaved(targets, (saved) => isSubset(expected, saved));
-          return { ok: files.every((f) => f.ok), files, checked_keys: Object.keys(expected).length };
+          const failedFiles = files.filter((f) => !f.ok);
+          return {
+            ok: failedFiles.length === 0,
+            pasted_keys: Object.keys(expected),
+            ...(files.length > 20 ? { count: files.length, failed: failedFiles } : { files }),
+          };
         }
 
         case 'set_view': {
@@ -1590,7 +1639,9 @@ export function useMcpBridge(handlers: McpHandlers) {
           if (typeof args.replace_name === 'string') {
             for (const m of editor().adjustments.masks || []) if (m.name === args.replace_name) replaced.add(m.id);
           }
-          setMasks((masks) => [...masks.filter((m) => !replaced.has(m.id)), container]);
+          // A failed AI step must not cost the photo its good mask: with AI components the old mask stays until the new one has data.
+          const deferRemoval = generators.length > 0 && replaced.size > 0;
+          setMasks((masks) => [...(deferRemoval ? masks : masks.filter((m) => !replaced.has(m.id))), container]);
           await settle();
           for (const sm of subMasks) aiFailures.delete(sm.id);
           for (const [step, generate] of generators.entries()) {
@@ -1601,9 +1652,9 @@ export function useMcpBridge(handlers: McpHandlers) {
           const aiIds = new Set(specs.map((spec, i) => (String(spec.type).startsWith('ai-') ? subMasks[i].id : null)).filter(Boolean));
           const missing = result.subMasks.filter((sm: SubMask) => aiIds.has(sm.id) && !sm.parameters?.maskDataBase64);
           const causes = missing.map((sm: SubMask) => aiFailures.get(sm.id)).filter(Boolean);
-          const saved = await persist(s.path);
           let check: Record<string, unknown> | undefined;
-          if (dressReports.length && args.check !== false) {
+          // Any AI mask gets its coverage checked: a segmentation that returns data but selects nothing is a failure too.
+          if ((dressReports.length || aiIds.size > 0) && args.check !== false) {
             // Numbers an agent without eyes can act on: where the mask landed and what it covers.
             const { base, overlay } = await overlayParts(s.path, container.id, 400);
             const rep: any = maskReport(base, overlay);
@@ -1616,6 +1667,17 @@ export function useMcpBridge(handlers: McpHandlers) {
               inside_saturation_pct: rep.inside_mask?.saturation_pct ?? null,
               inside_warm_minus_cool: rep.inside_mask?.warm_minus_cool ?? null,
             };
+          }
+          // Transaction: a mask with no data (or an empty dress) is rolled back, and the mask it was to replace stays.
+          const noMask = generators.length > 0 && (missing.length > 0 || dressReports.some((r: any) => r.found === false) || (check as any)?.empty === true);
+          if (noMask || deferRemoval) {
+            setMasks((masks) => masks.filter((m) => (noMask ? m.id !== container.id : !replaced.has(m.id))));
+            await settle();
+          }
+          const saved = await persist(s.path);
+          if (noMask) {
+            const why = causes.length ? causes.join('; ') : (dressReports.find((r: any) => r.warning) as any)?.warning ?? 'the segmentation found nothing';
+            fail(`[mask_not_created] No mask was added (${why}).${replaced.size ? ` The previous mask "${args.replace_name ?? [...replaced][0]}" was kept untouched.` : ''}`);
           }
           return {
             mask_id: container.id,
@@ -1714,9 +1776,11 @@ export function useMcpBridge(handlers: McpHandlers) {
               }, inner);
               const dress = made.dress ?? {};
               const ok = dress.found !== false && made.check?.empty !== true;
+              const tuned = ok && args.mode === 'neutral_white' ? await neutralizeDress(p, made.mask_id, root, args.roots, inner) : undefined;
               results.push({
                 path: label,
                 ok,
+                ...(tuned ? { neutral_white: tuned } : {}),
                 mask_id: made.mask_id,
                 masks_total: made.masks_total,
                 coverage_pct: made.check?.coverage_pct ?? null,
@@ -1760,6 +1824,79 @@ export function useMcpBridge(handlers: McpHandlers) {
             ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
             results,
             ...(jpeg ? { jpeg } : {}),
+          };
+        }
+
+        case 'select_skin': {
+          const paths: string[] = args.paths;
+          if (!Array.isArray(paths) || paths.length === 0) fail('paths must list at least one photo');
+          if (paths.length > 60) fail('Too many photos in one call (max 60)');
+          const name: string = args.name || 'Pieles claras';
+          const target: number = typeof args.target_luminance === 'number' ? args.target_luminance : 135;
+          const parts: string[] = Array.isArray(args.parts) ? args.parts : ['faceSkin', 'bodySkin'];
+          const start: Args = { exposure: 0.3, shadows: 12, highlights: -10, clarity: -8, ...(args.adjustments ?? {}) };
+          const results: Args[] = [];
+          const inner: JobCtx | undefined = job && { ...job, report: () => {} };
+          let stopped = false;
+          for (const p of paths) {
+            if (job?.stopped()) {
+              stopped = true;
+              break;
+            }
+            const label = relPath(root, p);
+            try {
+              await handle('open_photo', { path: p, root, roots: args.roots }, inner);
+              const made: any = await handle('add_mask', {
+                path: p, root, roots: args.roots, name, replace_name: name, adjustments: start, sub_masks: [{ type: 'ai-face', params: { parts } }],
+              }, inner);
+              let exposure: number = start.exposure, saturation: number = start.saturation ?? 0, temperature: number = start.temperature ?? 0;
+              let inside = await measureMask(p, made.mask_id);
+              // Closed loop on the skin itself: bring it to the target luminance without going pale or grey.
+              for (let i = 0; i < 3 && inside?.luminance; i++) {
+                const lum = inside.luminance.mean, sat = inside.saturation_pct ?? 0, warm = inside.warm_minus_cool ?? 0;
+                let changed = false;
+                if (Math.abs(lum - target) > 8) {
+                  exposure = Math.max(-0.5, Math.min(0.7, exposure + Math.log2(target / Math.max(lum, 1)) * 0.7));
+                  changed = true;
+                }
+                if (sat < 14 && saturation < 20) {
+                  saturation += 6;
+                  changed = true;
+                }
+                if (warm < 0 && temperature < 25) {
+                  temperature += 6;
+                  changed = true;
+                }
+                if (!changed) break;
+                await handle('update_mask', {
+                  path: p, root, roots: args.roots, mask_id: made.mask_id,
+                  adjustments: { exposure: Math.round(exposure * 100) / 100, saturation, temperature },
+                }, inner);
+                inside = await measureMask(p, made.mask_id);
+              }
+              const flags: string[] = [];
+              if (inside?.luminance && inside.luminance.mean < target - 25) flags.push(`skin still dark (${Math.round(inside.luminance.mean)} against a target of ${Math.round(target)}; the lift is capped at +0.7 EV, so raise the shadows or the photo exposure)`);
+              if (inside && (inside.saturation_pct ?? 0) < 12) flags.push('skin pale or grey');
+              if (inside && (inside.warm_minus_cool ?? 0) < 0) flags.push('skin cool or grey');
+              results.push({
+                path: label,
+                ok: true,
+                mask_id: made.mask_id,
+                skin: inside ? { luminance: Math.round(inside.luminance?.mean ?? 0), saturation_pct: inside.saturation_pct, warm_minus_cool: inside.warm_minus_cool } : null,
+                adjustments: { exposure: Math.round(exposure * 100) / 100, saturation, temperature },
+                ...(flags.length ? { warning: flags.join('; ') } : {}),
+              });
+            } catch (e) {
+              results.push({ path: label, ok: false, error: e instanceof Error ? e.message : String(e) });
+            }
+            job?.report({ done: results.length, total: paths.length, last: label }, results);
+          }
+          return {
+            photos: paths.length,
+            done: results.filter((r) => r.ok).length,
+            failed: results.filter((r) => !r.ok).length,
+            ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
+            results,
           };
         }
 

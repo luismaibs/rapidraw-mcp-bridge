@@ -8,6 +8,8 @@
     python repro.py queue       # do two long jobs asked at once run one after the other?
     python repro.py reload      # does a caller hear about a window reload (F5) instead of timing out?
     python repro.py jobs        # do long calls become followable, cancellable jobs? (editor started with RAPIDRAW_MCP_DETACH_S=2)
+    python repro.py transaction # does a failed select_dress keep the mask it was to replace?
+    python repro.py skin        # does select_skin fail cleanly on a photo without people?
     python repro.py all
 
 Needs the MCP-enabled RapidRAW open. Everything happens in a throwaway folder `_repro-<id>` inside the
@@ -97,13 +99,13 @@ def png_chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
 
-def make_png(path, w=640, h=480):
+def make_png(path, w=640, h=480, ellipse=True):
     rows = []
     for y in range(h):
         row = bytearray([0])
         for x in range(w):
             dx, dy = (x - w / 2) / (w * 0.22), (y - h * 0.55) / (h * 0.38)
-            r, g, b = (205, 215, 255) if dx * dx + dy * dy < 1 else (40 + x // 8, 90 + y // 8, 60)
+            r, g, b = (205, 215, 255) if ellipse and dx * dx + dy * dy < 1 else (40 + x // 8, 90 + y // 8, 60)
             row += bytes((r, g, b))
         rows.append(bytes(row))
     with path.open("xb") as f:
@@ -499,9 +501,66 @@ def scenario_verify(ws):
     return {"verify_failed": failed, "verify_checks": len(checks)}
 
 
+def scenario_transaction(ws):
+    """A mask that cannot be made must not cost the photo the mask it was to replace."""
+    print("== transaction: select_dress on a photo with no dress, over an existing mask of the same name")
+    make_png(ws.dir / "plain.png", ellipse=False)
+    plain = f"{ws.name}/plain.png"
+    s = Session()
+    checks = []
+
+    def check(name, passed, detail=""):
+        checks.append((name, passed))
+        print(f"  [{'ok' if passed else 'FAIL'}] {name} {detail}")
+
+    assert s.call("open_folder", folder=ws.name)[0]
+    assert s.call("open_photo", path=plain)[0]
+    ok, made, _ = s.call("add_mask", path=plain, name="Dress test", sub_masks=[{"type": "radial", "params": {
+        "centerX": 0.5, "centerY": 0.5, "radiusX": 0.2, "radiusY": 0.2}}], adjustments={"exposure": 0.2})
+    original = made.get("mask_id") if ok else None
+    check("the first mask is created", bool(original), str(made)[:80])
+
+    ok, rows, took = s.call("select_dress", paths=[plain], name="Dress test")
+    result = rows
+    if ok and isinstance(rows, dict) and rows.get("job"):
+        result, _ = wait_job(s, rows["job"], 240)
+    row = (result.get("results") or [{}])[0] if isinstance(result, dict) else {}
+    check("select_dress reports the photo as not ok", ok and row.get("ok") is False, str(row)[:160])
+    ok, listing, _ = s.call("list_masks", path=plain)
+    ids = [m["id"] for m in (listing.get("masks") or [])] if ok and isinstance(listing, dict) else []
+    check("the previous mask is still there, untouched", ids == [original], f"masks now {ids}, expected [{original}]")
+
+    ok, again, _ = s.call("add_mask", path=plain, name="Dress test", replace_name="Dress test",
+                          sub_masks=[{"type": "ai-dress", "params": {}}])
+    check("add_mask with a dress that is not there answers [mask_not_created]", (not ok) and "mask_not_created" in str(again), str(again)[:140])
+    ok, listing, _ = s.call("list_masks", path=plain)
+    ids = [m["id"] for m in (listing.get("masks") or [])] if ok and isinstance(listing, dict) else []
+    check("and still keeps the previous mask", ids == [original], f"masks now {ids}")
+    s.close()
+    failed = [n for n, p in checks if not p]
+    return {"verdict": "OK" if not failed else "FAILED", "failed": failed}
+
+
+def scenario_skin(ws):
+    """select_skin measures the skin and reports it; a photo without people keeps its previous skin mask."""
+    print("== skin: select_skin on a synthetic photo (no faces) must fail cleanly")
+    s = Session()
+    a, _ = ws.pngs
+    assert s.call("open_folder", folder=ws.name)[0]
+    ok, res, took = s.call("select_skin", paths=[a])
+    result = res
+    if ok and isinstance(res, dict) and res.get("job"):
+        result, _ = wait_job(s, res["job"], 240)
+    row = (result.get("results") or [{}])[0] if isinstance(result, dict) else {}
+    passed = ok and row.get("ok") is False
+    print(f"  [{'ok' if passed else 'FAIL'}] a photo without faces comes back not ok ({str(row)[:140]})")
+    s.close()
+    return {"verdict": "OK" if passed else "FAILED"}
+
+
 SCENARIOS = {"reopen": scenario_reopen, "busy": scenario_busy, "abandon": scenario_abandon, "minimized": scenario_minimized,
              "verify": scenario_verify, "queue": scenario_queue, "reload": scenario_reload,
-             "jobs": scenario_jobs}
+             "jobs": scenario_jobs, "transaction": scenario_transaction, "skin": scenario_skin}
 
 
 def main():

@@ -141,7 +141,7 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
             "id": "dress",
             "title": "Remove the blue cast from the bride's dress",
             "tools": ["select_dress", "job_status", "mask_overlay"],
-            "how": "Do it after the look is applied (local masks sit on top of it). select_dress works on photos with a bride in a white dress and reports ok false for the others: run it on the candidate shots in batches of 20, leave the not-ok photos alone and list them. Retry once the photos that failed with a memory error. Check coverage_pct and bbox in each row; look at mask_overlay only where a row looks off.",
+            "how": "Do it after the look is applied (local masks sit on top of it). select_dress works on photos with a bride in a white dress and reports ok false for the others: run it on the candidate shots in batches of 20, leave the not-ok photos alone and list them. Retry once the photos that failed with a memory error. Check coverage_pct and bbox in each row; look at mask_overlay only where a row looks off. Pass mode neutral_white to nudge each dress to a neutral white after the mask is made. A photo where no dress is found keeps any mask it already had.",
             "estimate": format!("{} if every shot were a candidate", minutes(secs)),
             "check": "no row with coverage 0 or a bbox spanning the whole frame; the dress is neutral in analyze_photo with mask_id",
         }));
@@ -153,12 +153,12 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
         steps.push(json!({
             "id": "skin",
             "title": "Brighten skin tones without touching the background",
-            "tools": ["add_mask", "analyze_photo", "mask_overlay"],
-            "how": "add_mask with an ai-face component (parts faceSkin and bodySkin) and a small positive exposure, a little extra brightness and a touch of warmth, per photo with people; use replace_name so a rerun never duplicates it. Check with analyze_photo and mask_id that skin luminance rose a few percent and warm_minus_cool stayed positive (no grey skin).",
+            "tools": ["select_skin", "job_status", "analyze_photo"],
+            "how": "select_skin on the photos with people, in batches of 20: it makes the face and body skin mask, measures the skin inside it and tunes exposure, saturation and warmth in up to three steps toward the target luminance (lift capped at +0.7 EV). Read the rows: a warning says the skin is still dark, pale or grey; look at those with a zoomed preview. A photo whose mask fails keeps its previous skin mask.",
             "estimate": minutes(secs),
             "check": "skin brighter but not pale; hair, background and clothes unchanged",
         }));
-        gaps.push("There is no dedicated skin tool: skin is a face-parts AI mask plus local adjustments, so groups of many people take one mask per photo.".into());
+        gaps.push("Skin is selected with the AI face model, one mask per photo; very dark, noisy low-light photos can stay grey even after the lift, and the row says so.".into());
     }
     if it.export {
         steps.push(json!({

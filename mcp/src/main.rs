@@ -297,6 +297,29 @@ struct SelectDress {
     /// Also return one contact sheet of the masks (red overlay) for up to 24 photos.
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<bool>,
+    /// "neutral_white": after the mask is made, nudge its temperature and tint until the inside of the dress measures neutral (no yellow, green or blue cast). The result row reports the values used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct SelectSkin {
+    /// Photos to process, one after another (max 60). Each is opened, masked and measured.
+    paths: Vec<String>,
+    /// Mask name; an existing mask with the same name is replaced only when the new one is made, so reruns never lose it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Starting local adjustments (default exposure 0.3, shadows 12, highlights -10, clarity -8). Exposure, saturation and temperature are then tuned from the measured skin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjustments: Option<Value>,
+    /// Skin luminance to reach, 0-255 (default 135).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_luminance: Option<f64>,
+    /// AI face parts to select (default faceSkin and bodySkin).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -867,6 +890,10 @@ impl Editor {
     #[tool(description = "Select the bride's wedding dress in many photos in one call and apply local adjustments only there (default: remove the blue cast). Per photo it opens the image, asks the AI for the dress and cleans the result with the photo's own pixels, so the bride's face, hair and skin, bridesmaids, the groom and stray bits are dropped and only the dress stays. An existing mask with the same name is replaced, so reruns never duplicate it. Returns one compact row per photo (coverage, bbox, how much was removed, warnings) and, with preview, a contact sheet. Photos without a bride come back not ok; leave them alone. If a row looks wrong, rerun that photo with region or exclude boxes.")]
     async fn select_dress(&self, Parameters(p): Parameters<SelectDress>) -> CallToolResult {
         self.run("select_dress", p).await
+    }
+    #[tool(description = "Lighten the skin of many photos in one call: per photo it opens the image, selects face and body skin with the AI face mask and then measures the skin inside the mask, adjusting exposure, saturation and warmth in up to 3 steps until the skin reaches the target luminance without going pale or grey. A photo whose mask cannot be made comes back not ok and keeps its previous skin mask. Rows report the measured luminance, saturation and warmth, and warn when the skin is still dark, pale or grey. The lift is capped at +0.7 EV so dark skin is lightened, not bleached.")]
+    async fn select_skin(&self, Parameters(p): Parameters<SelectSkin>) -> CallToolResult {
+        self.run("select_skin", p).await
     }
     #[tool(description = "Edit a mask: its local adjustments, name, strength, invert, visibility, or its components (change mode, add brush/eraser strokes to refine, adjust geometry).")]
     async fn update_mask(&self, Parameters(p): Parameters<UpdateMask>) -> CallToolResult {

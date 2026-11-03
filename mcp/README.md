@@ -166,10 +166,22 @@ Errors carry a code in brackets that says what to fix: `[editor_not_open]`, `[ed
   as you go, jobs that were running are lost. If RapidRAW switched itself to its OpenGL backend after the crash (which
   closes at the first use on some cards), it puts the backend back to `auto`. A healthy editor is left alone.
 
+Masks are transactional: when a mask cannot be made (no dress found, a segmentation error), the photo keeps the mask
+it was to replace and the reply says `[mask_not_created]` with the cause. Memory errors and "No original image
+loaded" are retried before a photo is given up on.
+
+- `select_dress ... mode: "neutral_white"` nudges each dress mask's temperature and tint until the inside of the dress
+  measures neutral, and reports the values it used.
+- `select_skin {paths}` makes the face and body skin mask per photo, measures the skin inside it and tunes exposure,
+  saturation and warmth (up to three steps, lift capped at +0.7 EV) toward a target luminance; rows warn when the skin
+  is still dark, pale or grey.
+- `open_photo` says `preview_only` when a RAW decodes to nothing but its embedded thumbnail; `paste_adjustments` lists
+  the settings it pasted and, for big batches, returns counts and failures only.
+
 Previews and analyses are rendered at the size that was asked for, not at full resolution and shrunk afterwards: a
 24 MP frame processed whole costs hundreds of MB of GPU memory, and repeating that is what exhausted it.
 
-## Tools (41)
+## Tools (42)
 
 Library: `status`, `list_folders`, `open_folder`, `list_photos`, `select_photos`, `open_photo`,
 `get_photo`, `set_rating`, `set_flag`, `set_color`, `set_tags`, `set_filter`, `trash_photos`,
@@ -178,7 +190,8 @@ Develop: `describe_adjustments`, `get_adjustments`, `set_adjustments`, `reset_ad
 `redo`, `transform_photo` (rotate/flip/straighten/crop), `auto_adjust`, `list_presets`, `apply_preset`.
 Seeing: `preview_photo` (after/before/side_by_side, zoomed region), `analyze_photo`.
 Masks: `list_masks`, `add_mask` (linear, radial, brush, all, ai-subject, ai-foreground, ai-sky, ai-text,
-ai-face, ai-dress), `select_dress` (the dress in many photos at once), `update_mask`, `delete_mask`,
+ai-face, ai-dress), `select_dress` (the dress in many photos at once), `select_skin` (lighter skin in many photos at
+once), `update_mask`, `delete_mask`,
 `mask_overlay`.
 Output: `export_photos`, `cancel_export`.
 Jobs: `job_status`, `cancel_job`.
@@ -189,7 +202,7 @@ Planning and recovery: `plan_task`, `assess_photos`, `restart_editor`.
 ```powershell
 .\target\debug\rapidraw-mcp.exe --doctor   # what is wrong and what to do (never starts or changes anything)
 cargo test                 # scheduling of the bridge (queue, jobs, cancel, reload) against a fake editor
-python smoke.py            # handshake, 41 tools, disconnected error path
+python smoke.py            # handshake, 42 tools, disconnected error path
 python smoke.py --live     # full integrated suite against the running editor
 python stress.py raw-copias  # 4 parallel clients, no crossed responses
 python repro.py verify     # saved is real; ranges; paste/reset confirmed (also: busy abandon queue reload jobs)
