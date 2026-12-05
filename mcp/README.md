@@ -22,6 +22,76 @@ agente (cliente MCP) → rapidraw-mcp.exe → pipe local autenticado → RapidRA
 | Confiar en lo que reporta | Una respuesta dice `saved: true` solo cuando el sidecar en disco se escribió y se leyó de vuelta con el mismo contenido. Las exportaciones y borrados se confirman en disco. |
 | Diagnosticarse solo | `rapidraw-mcp.exe --doctor`, un log correlacionado entre los tres procesos y un reporte en Markdown por cada sesión del agente. |
 
+## Medir como un colorista: scopes y `auto_grade`
+
+El agente no tiene que adivinar a ojo si el rostro quedó claro o si el fondo se comió el color: puede medirlo, igual
+que un panel de scopes, y ajustar hasta que los números lleguen a lo que pediste.
+
+### `measure_regions`: histogramas y scopes por región
+
+Compara regiones de la edición actual lado a lado. Una región es una máscara (`mask_id`), el rostro (`face: true`),
+un rectángulo (`region`) o todo menos una máscara o el rostro (`outside: true`, por ejemplo el fondo alrededor de la
+cara). De cada región devuelve:
+
+- el histograma de luminancia (32 barras) y los percentiles p5, p50 y p95 de cada canal R, G y B;
+- el nivel en **stops** (luz lineal, 0 = gris medio) y las estadísticas de siempre (recorte, saturación, calidez);
+- el color mediano en Lab, con su croma y su ángulo de tono (la piel cae cerca de 40-70°);
+- un bloque `relative_to_first` con las diferencias contra la primera región: stops, luminancia, calidez,
+  saturación y tono.
+
+Con `scopes` devuelve además **una imagen** con los scopes de la primera región (lo que queda fuera se atenúa):
+
+| Scope | Para qué sirve |
+|---|---|
+| `histogram` | Cómo se reparten sombras, tonos medios y luces |
+| `rgb_histogram` | Cada canal por separado: dominantes de color |
+| `waveform` | Dónde cae la luz, columna por columna de la foto |
+| `parade` | Los tres canales RGB lado a lado: se ve un cast de un vistazo |
+| `vectorscope` | Tono y saturación. La línea de piel marca dónde debe caer el rostro; la respuesta dice cuántos grados se aparta |
+| `false_color` | Bandas de exposición: negro recortado, gris medio, piel clara, casi blanco y blanco recortado, con el porcentaje de cada una |
+| `luma` | El brillo sin color |
+
+`scopes: ["all"]` los dibuja todos. Ejemplo (rostro y fondo, con scopes del rostro):
+
+```json
+{
+  "path": "C:/Fotos/IMG_9200.CR2",
+  "regions": [
+    { "name": "rostro", "face": true },
+    { "name": "fondo", "face": true, "outside": true }
+  ],
+  "scopes": ["all"]
+}
+```
+
+### `auto_grade`: ajustar midiendo, en lazo cerrado
+
+Cada paso es una región y lo que debe medir. La herramienta prueba valores renderizando, mide las regiones como lo
+hace `measure_regions`, mueve los sliders (exposición, temperatura, tinte y saturación, de toda la foto o de una
+máscara) y repite hasta que cada región queda dentro de la tolerancia. Se queda con la mejor ronda, **escribe una sola
+vez** y vuelve a medir lo guardado. Los objetivos posibles son `luma_p50`, `exposure_stops`, `vs` (tantos stops contra
+un paso anterior), `warm_minus_cool`, `green_minus_magenta` y `saturation_pct`.
+
+```json
+{
+  "path": "C:/Fotos/IMG_9200.CR2",
+  "steps": [
+    { "name": "rostro", "face": true, "target": { "exposure_stops": 0.2 } },
+    { "name": "fondo", "mask_id": "<id de la máscara del fondo>",
+      "target": { "vs": { "step": "rostro", "exposure_stops": -1.0 } } }
+  ]
+}
+```
+
+Reglas que conviene saber:
+
+- Dos pasos no pueden mover el mismo slider: el fondo necesita su propia máscara (`add_mask` primero) para no mover
+  también el rostro. Si falta, la herramienta se detiene y lo dice.
+- `dry_run: true` calcula y cuenta qué fijaría, sin escribir nada. Un `undo` revierte lo escrito.
+- Si un objetivo no se alcanza, la respuesta dice qué lo limitó (por ejemplo un slider en su tope).
+- Mide números, no gusto: después conviene mirar la foto. Los objetivos pueden salir de una foto de referencia que te
+  guste, midiéndola con `measure_regions`.
+
 ## Cómo se conecta
 
 Una sola vez:
