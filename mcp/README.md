@@ -8,6 +8,18 @@ lo ve, y al revés. Solo Windows.
 agente (cliente MCP) → rapidraw-mcp.exe → pipe local autenticado → RapidRAW
 ```
 
+## Qué puede hacer
+
+| Capacidad | Qué pasa |
+|---|---|
+| Copiar el look de una foto de referencia | El agente lee cómo se hizo la referencia (blancos, negros, cada familia de color) y reestiliza las fotos una por una, comparando cada una con la referencia y juzgando el resultado a ojo. No se pega un único filtro sobre todo. |
+| Descartar cientos de fotos midiendo | `assess_photos` mide nitidez (del rostro principal cuando lo hay), exposición y recorte, comparando contra otras fotos de la misma cámara, y sugiere estrellas y fotos movidas. |
+| Seleccionar un sujeto limpiamente | `select_dress` y `select_skin` convierten una silueta de IA en una máscara limpia usando los píxeles de la propia foto, en muchas fotos con una sola llamada, con correcciones locales medidas. |
+| Planear pedidos de varios pasos | `plan_task` lee la carpeta y convierte un pedido escrito en español o inglés en un plan ordenado, con conteos reales, tiempos estimados y los límites de las herramientas. |
+| No perder trabajo en una tarea larga | Las exportaciones, máscaras de IA y lotes devuelven un id de trabajo en vez de agotar el tiempo. El trabajo sigue si el agente deja de esperar, y se puede seguir o cancelar. |
+| Confiar en lo que reporta | Una respuesta dice `saved: true` solo cuando el sidecar en disco se escribió y se leyó de vuelta con el mismo contenido. Las exportaciones y borrados se confirman en disco. |
+| Diagnosticarse solo | `rapidraw-mcp.exe --doctor`, un log correlacionado entre los tres procesos y un reporte en Markdown por cada sesión del agente. |
+
 ## Cómo se conecta
 
 Una sola vez:
