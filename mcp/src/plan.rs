@@ -1,6 +1,7 @@
 //! `plan_task`: turns a goal written in plain language into an ordered plan made of this server's own tools.
 //! The server reads the folder first (counts, RAW+JPEG pairs, edits already there), so the plan carries real
 //! numbers and time estimates instead of generic advice.
+use crate::styles::Style;
 use serde_json::{Value, json};
 
 /// Lowercase without accents, so Spanish and English goals match the same words.
@@ -66,8 +67,13 @@ fn minutes(seconds: u64) -> String {
     }
 }
 
-pub fn build(goal: &str, inventory: &Value) -> Value {
+/// `style` is the saved style the goal resolves to and whether the goal named it (otherwise it is the default one).
+/// A named style always drives the look. The default one drives a plain "edit my photos" request, but not one that
+/// asks for another look (a reference photo, or the generic cinematic recipe).
+pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Value {
     let it = intents(goal);
+    let wants_other_look = it.reference || fold(goal).contains("cinemat");
+    let style = style.filter(|(_, explicit)| *explicit || (it.style && !wants_other_look));
     let images = n(inventory, "images");
     let shots = n(inventory, "distinct_shots").max(1);
     let pairs = n(inventory, "raw_plus_jpeg_pairs");
@@ -118,7 +124,26 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
             "check": "set_filter by rating shows the expected counts per star",
         }));
     }
-    if it.reference {
+    if let Some((s, explicit)) = style {
+        let secs = shots * 45;
+        total_s += secs;
+        let count = s.phases.len();
+        for (i, p) in s.phases.iter().enumerate() {
+            steps.push(json!({
+                "id": format!("style-{}", i + 1),
+                "title": format!("{} ({}, step {} of {count})", p.title, s.name, i + 1),
+                "tools": p.tools,
+                "how": format!("For each photo, in order, judging it by eye: {}", p.how),
+                "estimate": if i == 0 { format!("{} for the whole style", minutes(secs)) } else { String::new() },
+                "check": "preview the photo after this phase; correct once or twice at most and move on",
+            }));
+        }
+        if edited > 0 {
+            warnings.push(format!("{edited} photos already carry edits; the first phase of {} starts from zero and replaces them (reset_adjustments also clears masks and crop). Say so to the user before starting.", s.name));
+        }
+        gaps.push(format!("Style {}{} is a recipe the agent follows photo by photo, not a preset of fixed values: each photo gets its own settings. Do not copy one photo's adjustments onto the others.", s.name, if explicit { "" } else { " (the default style)" }));
+    }
+    if it.reference && style.is_none() {
         let secs = shots * 40;
         total_s += secs;
         steps.push(json!({
@@ -134,7 +159,7 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
             warnings.push(format!("{edited} photos already carry edits; style_photo with reset true clears only the look (tone, colour, HSL, grading, curves) and keeps masks, crop and detail settings; without reset it merges."));
         }
     }
-    if it.style && !it.reference {
+    if it.style && !it.reference && style.is_none() {
         let secs = 20 + shots / 2;
         total_s += secs;
         steps.push(json!({
@@ -208,6 +233,7 @@ pub fn build(goal: &str, inventory: &Value) -> Value {
 
     json!({
         "goal": goal,
+        "style": style.map(|(s, explicit)| json!({"name": s.name, "from": if explicit { "named in the goal" } else { "default style" }})),
         "folder": inventory["folder"],
         "inventory": {
             "images": images,
@@ -256,14 +282,14 @@ mod tests {
 
     #[test]
     fn the_plan_follows_a_sensible_order() {
-        let plan = build(REQUEST, &inventory());
+        let plan = build(REQUEST, &inventory(), None);
         assert_eq!(ids(&plan), ["look", "measure", "remove", "rate", "style", "dress", "skin", "check"]);
         assert!(plan["estimated_total"].as_str().unwrap().contains("h"), "{}", plan["estimated_total"]);
     }
 
     #[test]
     fn pairs_and_numbers_reach_the_plan() {
-        let plan = build(REQUEST, &inventory());
+        let plan = build(REQUEST, &inventory(), None);
         let look = plan["steps"][0]["how"].as_str().unwrap();
         assert!(look.contains("201 distinct shots") && look.contains("131"), "{look}");
         assert_eq!(plan["inventory"]["images"], 332);
@@ -286,7 +312,9 @@ mod tests {
         let goal = "quiero que todas las fotos se parezcan a esta foto de referencia, con la misma luz y color, y que queden coherentes";
         let it = intents(goal);
         assert!(it.reference, "{it:?}");
-        let plan = build(goal, &inventory());
+        let x = crate::styles::xmode();
+        // The default style does not override a request to copy a reference.
+        let plan = build(goal, &inventory(), Some((&x, false)));
         assert_eq!(ids(&plan), ["look", "match", "check"]);
         let how = plan["steps"][1]["how"].as_str().unwrap();
         assert!(how.contains("analyze_reference") && how.contains("style_photo") && how.contains("review_set"), "{how}");
@@ -300,8 +328,43 @@ mod tests {
 
     #[test]
     fn an_empty_goal_says_so_instead_of_inventing_work() {
-        let plan = build("hazlo bonito", &inventory());
+        let x = crate::styles::xmode();
+        let plan = build("hazlo bonito", &inventory(), Some((&x, false)));
         assert_eq!(ids(&plan), ["look", "check"]);
         assert!(!plan["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_my_photos_follows_the_default_style_phase_by_phase() {
+        let x = crate::styles::xmode();
+        let plan = build("edita mis fotos", &inventory(), Some((&x, false)));
+        assert_eq!(ids(&plan), ["look", "style-1", "style-2", "style-3", "style-4", "style-5", "check"]);
+        assert_eq!(plan["style"]["name"], "xmode");
+        assert_eq!(plan["style"]["from"], "default style");
+        let first = plan["steps"][1]["how"].as_str().unwrap();
+        assert!(first.contains("agx") && first.contains("reset_adjustments"), "{first}");
+    }
+
+    #[test]
+    fn a_style_named_in_the_goal_wins_even_with_a_cinematic_word() {
+        let x = crate::styles::xmode();
+        let plan = build("edita en xmode, cinematografico", &inventory(), Some((&x, true)));
+        assert!(ids(&plan).contains(&"style-3".to_string()));
+        assert_eq!(plan["style"]["from"], "named in the goal");
+    }
+
+    #[test]
+    fn the_default_style_does_not_hijack_a_request_for_cinematic() {
+        let x = crate::styles::xmode();
+        let plan = build("edita todas las fotos con un estilo cinematografico", &inventory(), Some((&x, false)));
+        assert_eq!(ids(&plan), ["look", "style", "check"]);
+        assert!(plan["style"].is_null());
+    }
+
+    #[test]
+    fn a_goal_without_editing_does_not_trigger_the_default_style() {
+        let x = crate::styles::xmode();
+        let plan = build("exporta las fotos", &inventory(), Some((&x, false)));
+        assert_eq!(ids(&plan), ["look", "export", "check"]);
     }
 }

@@ -5,6 +5,7 @@ mod doctor;
 mod plan;
 mod report;
 mod restart;
+mod styles;
 mod wire;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -37,7 +38,7 @@ fn flatten_schema(schema: &mut schemars::Schema) {
         if untyped {
             let mut plain = serde_json::Map::new();
             match name.as_str() {
-                "sub_masks" => {
+                "sub_masks" | "phases" => {
                     plain.insert("type".into(), json!("array"));
                     plain.insert("items".into(), json!({"type": "object"}));
                 }
@@ -596,6 +597,30 @@ struct PlanTask {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = flatten_schema)]
+struct StyleName {
+    /// Style name, for example xmode (case does not matter).
+    name: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct SaveStyle {
+    /// Name: letters, digits, '.', '_' or '-' (up to 40 characters). Saving an existing name replaces it.
+    name: String,
+    /// One or two sentences: what the style looks like and when to use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// The phases, in order. Each one is an object {title, how, tools?}: `how` says what to do on each photo in that phase.
+    phases: Value,
+    /// Also make it the default style (the one used when the user just says "edit my photos").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    make_default: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
 struct Restart {
     /// Restart even if the editor still answers (default false: a healthy editor is left alone).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -861,6 +886,20 @@ impl Editor {
         result
     }
 
+    /// Styles live on disk beside the config, so these tools never need the editor.
+    fn style_call(&self, op: &str, f: impl FnOnce(&std::path::Path) -> Result<Value, String>) -> CallToolResult {
+        let began = Instant::now();
+        let result = match styles::path() {
+            Some(path) => f(&path),
+            None => Err("Cannot find the profile folder (APPDATA) to keep styles in".to_string()),
+        };
+        self.report.call(op, "-", began.elapsed(), result.as_ref().map_err(String::as_str));
+        match result {
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+        }
+    }
+
     async fn run(&self, op: &str, params: impl Serialize) -> CallToolResult {
         match self.exchange(op, params).await {
             // An editor opened before this operation existed does not know it; the protocol number did not change
@@ -1094,9 +1133,36 @@ impl Editor {
             Ok(inventory) => {
                 self.planned.store(true, Ordering::Relaxed);
                 self.report.planned();
-                CallToolResult::success(vec![ContentBlock::text(plan::build(&p.goal, &inventory).to_string())])
+                let style = styles::path().map(|path| styles::resolve(&path, &p.goal));
+                let plan = plan::build(&p.goal, &inventory, style.as_ref().map(|(s, explicit)| (s, *explicit)));
+                CallToolResult::success(vec![ContentBlock::text(plan.to_string())])
             }
         }
+    }
+    #[tool(description = "List the editing styles and which one is the default. A style is a recipe in phases that is followed photo by photo (xmode is built in: reset + AgX, parametric curves on the subject, radial/linear masks, colour grading + colour mixer, creative pass). When the user says just \"edit my photos\", plan_task uses the default style.")]
+    async fn list_styles(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
+        self.style_call("list_styles", |path| Ok(styles::list(path)))
+    }
+    #[tool(description = "Read one style in full: its description and every phase with what to do on each photo.")]
+    async fn get_style(&self, Parameters(p): Parameters<StyleName>) -> CallToolResult {
+        self.style_call("get_style", |path| styles::get(path, &p.name))
+    }
+    #[tool(description = "Save a style (a new one, or replace one with the same name) from phases the user described, and optionally make it the default. Each phase is {title, how, tools?}.")]
+    async fn save_style(&self, Parameters(p): Parameters<SaveStyle>) -> CallToolResult {
+        self.style_call("save_style", |path| {
+            let phases: Vec<styles::Phase> = serde_json::from_value(p.phases.clone())
+                .map_err(|e| format!("phases must be a list of {{title, how, tools?}}: {e}"))?;
+            let style = styles::Style { name: p.name.clone(), description: p.description.clone().unwrap_or_default(), phases };
+            styles::save(path, style, p.make_default.unwrap_or(false))
+        })
+    }
+    #[tool(description = "Choose the default style: the one plan_task follows when the user asks to edit photos without naming a style.")]
+    async fn set_default_style(&self, Parameters(p): Parameters<StyleName>) -> CallToolResult {
+        self.style_call("set_default_style", |path| styles::set_default(path, &p.name))
+    }
+    #[tool(description = "Delete a saved style. The built-in xmode cannot be deleted (only a saved xmode of your own, which brings the built-in one back).")]
+    async fn delete_style(&self, Parameters(p): Parameters<StyleName>) -> CallToolResult {
+        self.style_call("delete_style", |path| styles::delete(path, &p.name))
     }
     #[tool(description = "Stop a queued or running operation by its job id. A running one finishes the step it is on (one photo, one segmentation) and keeps what was already done.")]
     async fn cancel_job(&self, Parameters(p): Parameters<JobRef>) -> CallToolResult {
@@ -1122,6 +1188,7 @@ impl ServerHandler for Editor {
              preview_photo again (compare=side_by_side, region for zoomed inspection), mask_overlay for masks, \
              undo if worse, export_photos when done. Never edit without checking the result. \
              For a request with several steps, call plan_task first, tell the user the plan, then follow it. To cull or rank many photos use assess_photos instead of judging each by eye. \
+             Styles: when the user asks to edit their photos without describing a look, or names a style (\"estilo xmode\"), use the saved style: plan_task returns its phases (the built-in xmode unless the user chose another default with set_default_style; list_styles, get_style, save_style, delete_style manage them). Follow each phase on every photo, judging by eye; a style is a recipe, not values to paste. \
              To give photos the look of a reference image, work like a photographer, not like a filter: (1) analyze_reference and LOOK at the picture: how are its whites, its blacks, its greens, blues and skin; tell the user the recipe. (2) For each photo: compare_to_reference, look at the picture next to the reference, decide what THIS photo needs given its own light (flash at night is not golden hour), apply it with style_photo (global sliders, hsl per colour family, colorGrading, curves), look at the result and correct once or twice. Different photos get different settings; a colour that dominates a photo but barely exists in the reference (green bushes, a coloured wall) must be tamed. (3) review_set to judge the whole set next to the reference and fix the photos that break it. Do not paste one photo's adjustments onto others and do not rely on match_style for the style. \
              Long operations (export_photos, select_dress, select_skin, match_style, assess_photos, AI masks) never time out: if one is still going after ~45 s the reply is a job id with state running or queued, \
              not a result. The work continues on its own, even if you stop waiting. Follow it with job_status (progress, partial results, then the full result; wait_s holds the answer until it finishes, so there is no need to sleep), \
