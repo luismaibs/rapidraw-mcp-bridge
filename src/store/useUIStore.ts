@@ -186,6 +186,26 @@ export function reconcileWorkspace(
   };
 }
 
+export type SourcesMode = 'folders' | 'photos';
+
+const SOURCES_MODE_KEY = 'rapidraw.sourcesMode';
+
+function readSavedSourcesMode(): SourcesMode {
+  try {
+    return localStorage.getItem(SOURCES_MODE_KEY) === 'folders' ? 'folders' : 'photos';
+  } catch {
+    return 'photos';
+  }
+}
+
+export function saveSourcesMode(mode: SourcesMode) {
+  try {
+    localStorage.setItem(SOURCES_MODE_KEY, mode);
+  } catch {
+    // storage may be blocked; the choice then lasts only for this session
+  }
+}
+
 export const isPanelVisible = (state: UIState, panel: Panel) =>
   (Object.keys(state.activePanels) as PanelRegion[]).some(
     (region) =>
@@ -202,6 +222,7 @@ export interface UIState {
   uiVisibility: UiVisibility;
   isLibraryExportPanelVisible: boolean;
   isSettingsOpen: boolean;
+  sourcesMode: SourcesMode;
 
   leftPanelWidth: number;
   rightPanelWidth: number;
@@ -270,6 +291,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   uiVisibility: { filmstrip: true, leftPanel: true, rightPanel: true, quickFilter: false },
   isLibraryExportPanelVisible: false,
   isSettingsOpen: false,
+  sourcesMode: readSavedSourcesMode(),
 
   leftPanelWidth: DEFAULT_PANEL_WIDTH,
   rightPanelWidth: DEFAULT_PANEL_WIDTH,

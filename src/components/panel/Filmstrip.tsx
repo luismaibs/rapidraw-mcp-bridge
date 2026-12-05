@@ -35,7 +35,7 @@ interface ItemData {
   setRatio: (path: string, ratio: number) => void;
 }
 
-const FilmstripThumbnail = memo(
+export const FilmstripThumbnail = memo(
   ({
     imageFile,
     rating,

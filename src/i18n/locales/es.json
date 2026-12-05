@@ -1201,6 +1201,9 @@
         "modified": "Fecha de modificación",
         "name": "Alfabéticamente"
       },
+      "photosTitle": "Fotos",
+      "showFolders": "Mostrar carpetas",
+      "showPhotos": "Mostrar fotos",
       "sourcesTitle": "Fuentes",
       "tooltips": {
         "clearSearch": "Borrar búsqueda",

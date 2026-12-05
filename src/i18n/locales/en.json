@@ -1176,6 +1176,9 @@
         "modified": "Date Modified",
         "name": "Alphabetically"
       },
+      "photosTitle": "Photos",
+      "showFolders": "Show folders",
+      "showPhotos": "Show photos",
       "sourcesTitle": "Sources",
       "tooltips": {
         "clearSearch": "Clear search",

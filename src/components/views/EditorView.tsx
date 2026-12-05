@@ -9,7 +9,7 @@ import Resizer from '../ui/Resizer';
 import { MobilePanelSwitcher } from '../panel/PanelSwitcher';
 
 import { useEditorStore } from '../../store/useEditorStore';
-import { useUIStore } from '../../store/useUIStore';
+import { isPanelVisible, useUIStore } from '../../store/useUIStore';
 import { useLibraryStore } from '../../store/useLibraryStore';
 import { useProcessStore } from '../../store/useProcessStore';
 import { getImageFlag } from '../../utils/imageFlags';
@@ -84,6 +84,13 @@ export default function EditorView({
     })),
   );
 
+  // The photos live in the left "Sources" panel while it is open on that tab; the bottom bar then
+  // keeps only ratings, flags, colours and filters.
+  const photosListedInSources = useUIStore(
+    (state) => layoutMode === 'full' && state.sourcesMode === 'photos' && isPanelVisible(state, Panel.FolderTree),
+  );
+  const showBottomFilmstrip = layoutMode !== 'compact' && !photosListedInSources;
+
   const { multiSelectedPaths, imageRatings, flag, isViewLoading } = useLibraryStore(
     useShallow((state) => ({
       multiSelectedPaths: state.multiSelectedPaths,
@@ -136,7 +143,7 @@ export default function EditorView({
       rating={imageRatings[selectedImage?.path || ''] || 0}
       flag={flag}
       selectedImage={selectedImage ?? undefined}
-      showFilmstrip={layoutMode !== 'compact'}
+      showFilmstrip={showBottomFilmstrip}
       layoutMode={layoutMode}
       showZoomControls={!isAndroid}
       thumbnailAspectRatio={thumbnailAspectRatio}
@@ -155,7 +162,7 @@ export default function EditorView({
         opacity: isFullScreen ? 0 : 1,
       }}
     >
-      {layoutMode !== 'compact' && (
+      {showBottomFilmstrip && (
         <Resizer
           direction={Orientation.Horizontal}
           onMouseDown={createResizeHandler('bottom', bottomPanelHeight)}

@@ -38,7 +38,14 @@ import LibraryView from './components/views/LibraryView';
 
 import { ContextMenuProvider } from './context/ContextMenuContext';
 import { useSettingsStore } from './store/useSettingsStore';
-import { DEFAULT_BOTTOM_PANEL_HEIGHT, DEFAULT_PANEL_WIDTH, useUIStore } from './store/useUIStore';
+import {
+  DEFAULT_BOTTOM_PANEL_HEIGHT,
+  DEFAULT_PANEL_WIDTH,
+  saveSourcesMode,
+  useUIStore,
+  type SourcesMode,
+} from './store/useUIStore';
+import SourcesPhotos from './components/panel/SourcesPhotos';
 import { useLibraryStore } from './store/useLibraryStore';
 import { useEditorStore } from './store/useEditorStore';
 import { JobKind, useProcessStore } from './store/useProcessStore';
@@ -168,6 +175,7 @@ function App() {
     activePanel,
     activeLayoutDragItem,
     isSettingsOpen,
+    sourcesMode,
     setUI,
     setPanel,
     setLayoutDragItem,
@@ -186,6 +194,7 @@ function App() {
       activePanel: state.activePanel,
       activeLayoutDragItem: state.activeLayoutDragItem,
       isSettingsOpen: state.isSettingsOpen,
+      sourcesMode: state.sourcesMode,
       setUI: state.setUI,
       setPanel: state.setPanel,
       setLayoutDragItem: state.setLayoutDragItem,
@@ -725,12 +734,39 @@ function App() {
     [expandedFolders, appSettings?.enableFolderImageCounts, setLibrary],
   );
 
+  const canListPhotosInSources = layoutMode === 'full' && activeView === 'editor' && !!selectedImage;
+  const showPhotosInSources = canListPhotosInSources && sourcesMode === 'photos';
+  const setSourcesMode = useCallback(
+    (mode: SourcesMode) => {
+      saveSourcesMode(mode);
+      setUI({ sourcesMode: mode });
+    },
+    [setUI],
+  );
+
   const renderAppPanel = useCallback(
     (panelId: Panel) => {
       switch (panelId) {
         case Panel.FolderTree:
+          if (showPhotosInSources) {
+            return (
+              <SourcesPhotos
+                imageList={sortedImageList}
+                isResizing={isResizing}
+                onClearSelection={handleClearSelection}
+                onContextMenu={handleThumbnailContextMenu}
+                onEmptyAreaContextMenu={handleMainLibraryContextMenu}
+                onImageSelect={handleImageClick}
+                onRequestThumbnails={requestThumbnails}
+                onShowFolders={() => setSourcesMode('folders')}
+                style={{ width: '100%', height: '100%' }}
+                thumbnailAspectRatio={thumbnailAspectRatio}
+              />
+            );
+          }
           return (
             <FolderTree
+              onShowPhotos={canListPhotosInSources ? () => setSourcesMode('photos') : undefined}
               isResizing={isResizing}
               onContextMenu={handleFolderTreeContextMenu}
               onAlbumContextMenu={handleAlbumTreeContextMenu}
@@ -797,6 +833,16 @@ function App() {
       appSettings,
       handleSettingsChange,
       rootPaths,
+      showPhotosInSources,
+      canListPhotosInSources,
+      setSourcesMode,
+      sortedImageList,
+      handleClearSelection,
+      handleThumbnailContextMenu,
+      handleMainLibraryContextMenu,
+      handleImageClick,
+      requestThumbnails,
+      thumbnailAspectRatio,
     ],
   );
 

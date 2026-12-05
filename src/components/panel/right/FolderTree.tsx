@@ -26,6 +26,7 @@ import {
   FolderPlus,
   RefreshCw,
   Menu,
+  Images,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { motion, AnimatePresence, LayoutGroup } from 'framer-motion';
@@ -64,6 +65,7 @@ interface FolderTreeProps {
   onOpenFolder(): void;
   onNavBack(): void;
   onNavForward(): void;
+  onShowPhotos?(): void;
   style: any;
   isInstantTransition: boolean;
 }
@@ -695,6 +697,7 @@ export default function FolderTree({
   onOpenFolder,
   onNavBack,
   onNavForward,
+  onShowPhotos,
   style,
   isInstantTransition,
 }: FolderTreeProps) {
@@ -879,6 +882,15 @@ export default function FolderTree({
       <div className="p-3 flex justify-between items-center shrink-0 border-b border-surface">
         <Text variant={TextVariants.title}>{t('library.folders.sourcesTitle')}</Text>
         <div className="flex items-center gap-1">
+          {onShowPhotos && (
+            <button
+              className="p-1.5 rounded-full hover:bg-surface transition-colors text-text-secondary hover:text-text-primary"
+              onClick={onShowPhotos}
+              data-tooltip={t('library.folders.showPhotos', { defaultValue: 'Show photos' })}
+            >
+              <Images size={16} />
+            </button>
+          )}
           <button
             className="p-1.5 rounded-full hover:bg-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-text-secondary hover:text-text-primary"
             disabled={navIndex <= 0}
