@@ -596,6 +596,254 @@ const lumaGrid = (canvas: HTMLCanvasElement) => {
   return rows;
 };
 
+// Histogram-level description of a region (measure_regions): luminance histogram, per-channel percentiles,
+// exposure in stops (linear light, 0 = middle grey) and the median colour in Lab with its hue angle.
+// `weights` (0..1 per pixel) restricts it to a mask; omitted means the whole canvas.
+const regionDetail = (canvas: HTMLCanvasElement, weights?: Float32Array | null, invert = false) => {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const BINS = 32;
+  const lumaHist = new Float64Array(BINS);
+  const chan = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
+  const labBins = [new Float64Array(256), new Float64Array(256), new Float64Array(256)]; // L 0..100, a and b -128..127
+  const lab = new Float32Array(3);
+  let total = 0, linear = 0;
+  for (let i = 0, px = 0; i < data.length; i += 4, px++) {
+    const w = weights ? (invert ? 1 - weights[px] : weights[px]) : 1;
+    if (w <= 0.01) continue;
+    const R = data[i], G = data[i + 1], B = data[i + 2];
+    const y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+    lumaHist[Math.min(BINS - 1, Math.floor((y / 256) * BINS))] += w;
+    chan[0][R] += w; chan[1][G] += w; chan[2][B] += w;
+    linear += (0.2126 * LINEAR_RGB[R] + 0.7152 * LINEAR_RGB[G] + 0.0722 * LINEAR_RGB[B]) * w;
+    labPixel(R, G, B, lab, 0);
+    labBins[0][Math.max(0, Math.min(255, Math.round(lab[0] * 2.55)))] += w;
+    labBins[1][Math.max(0, Math.min(255, Math.round(lab[1]) + 128))] += w;
+    labBins[2][Math.max(0, Math.min(255, Math.round(lab[2]) + 128))] += w;
+    total += w;
+  }
+  if (total === 0) return null;
+  const quant = (hist: Float64Array, q: number) => {
+    let acc = 0;
+    for (let k = 0; k < hist.length; k++) {
+      acc += hist[k];
+      if (acc >= q * total) return k;
+    }
+    return hist.length - 1;
+  };
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const L = quant(labBins[0], 0.5) / 2.55;
+  const a = quant(labBins[1], 0.5) - 128;
+  const b = quant(labBins[2], 0.5) - 128;
+  const hue = (Math.atan2(b, a) * 180) / Math.PI;
+  const channel = (hist: Float64Array) => ({ p5: quant(hist, 0.05), p50: quant(hist, 0.5), p95: quant(hist, 0.95) });
+  return {
+    luma_hist_pct: Array.from(lumaHist, (v) => r1((v / total) * 100)),
+    luma_hist_note: `${BINS} equal bins from black to white, percent of the region`,
+    channels: { r: channel(chan[0]), g: channel(chan[1]), b: channel(chan[2]) },
+    exposure_stops: r1(Math.log2(Math.max(1e-6, linear / total) / 0.18)),
+    median_lab: { L: r1(L), a, b },
+    chroma: r1(Math.hypot(a, b)),
+    hue_deg: r1(hue < 0 ? hue + 360 : hue),
+  };
+};
+
+// Colour-grading scopes (measure_regions with scopes): the same panels a grading suite offers, drawn from the
+// render, restricted to a region when weights are given. Returns one image plus the figures behind two of them.
+const SCOPE_NAMES = ['histogram', 'rgb_histogram', 'waveform', 'parade', 'vectorscope', 'false_color', 'luma'] as const;
+const FALSE_COLOR_BANDS: Array<{ name: string; from: number; to: number; rgb: [number, number, number] }> = [
+  { name: 'black clip (0-2 IRE)', from: 0, to: 2, rgb: [120, 40, 200] },
+  { name: 'near black (2-10)', from: 2, to: 10, rgb: [40, 90, 220] },
+  { name: 'shadows (10-38)', from: 10, to: 38, rgb: [0, 0, 0] },
+  { name: 'middle grey (38-46)', from: 38, to: 46, rgb: [60, 190, 80] },
+  { name: 'mids (46-52)', from: 46, to: 52, rgb: [0, 0, 0] },
+  { name: 'light skin (52-62)', from: 52, to: 62, rgb: [240, 140, 170] },
+  { name: 'highlights (62-90)', from: 62, to: 90, rgb: [0, 0, 0] },
+  { name: 'near white (90-97)', from: 90, to: 97, rgb: [240, 220, 40] },
+  { name: 'white clip (97-100)', from: 97, to: 101, rgb: [235, 40, 40] },
+];
+const SKIN_LINE_DEG = 123; // the skin-tone line of a vectorscope, counter-clockwise from the +Cb axis
+
+const drawScopes = (canvas: HTMLCanvasElement, weights: Float32Array | null | undefined, invert: boolean, which: string[]) => {
+  const src = canvas.getContext('2d');
+  if (!src) return null;
+  const W = canvas.width, H = canvas.height;
+  const { data } = src.getImageData(0, 0, W, H);
+  const TW = 360, TH = 240, LABEL = 20, PW = TW / 3;
+  const lumaHist = new Float64Array(256);
+  const chan = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
+  const wave = new Float32Array(TW * TH);
+  const parade = [new Float32Array(PW * TH), new Float32Array(PW * TH), new Float32Array(PW * TH)];
+  const VS = TH;
+  const vecN = new Float32Array(VS * VS), vecR = new Float32Array(VS * VS), vecG = new Float32Array(VS * VS), vecB = new Float32Array(VS * VS);
+  const vecScale = (VS / 2 - 6) / 0.4;
+  const bandShare = new Float64Array(FALSE_COLOR_BANDS.length);
+  const weightOf = (px: number) => (weights ? (invert ? 1 - weights[px] : weights[px]) : 1);
+  let total = 0, sumCb = 0, sumCr = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const px = y * W + x;
+      const w = weightOf(px);
+      if (w <= 0.01) continue;
+      const i = px * 4;
+      const R = data[i], G = data[i + 1], B = data[i + 2];
+      const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+      const yi = Math.min(255, Math.round(Y));
+      total += w;
+      lumaHist[yi] += w;
+      chan[0][R] += w; chan[1][G] += w; chan[2][B] += w;
+      const row = TH - 1 - Math.round((Y / 255) * (TH - 1));
+      wave[row * TW + Math.min(TW - 1, Math.floor((x / W) * TW))] += w;
+      const pc = Math.min(PW - 1, Math.floor((x / W) * PW));
+      parade[0][(TH - 1 - Math.round((R / 255) * (TH - 1))) * PW + pc] += w;
+      parade[1][(TH - 1 - Math.round((G / 255) * (TH - 1))) * PW + pc] += w;
+      parade[2][(TH - 1 - Math.round((B / 255) * (TH - 1))) * PW + pc] += w;
+      const cb = (B - Y) / 255 / 1.8556, cr = (R - Y) / 255 / 1.5748;
+      sumCb += cb * w; sumCr += cr * w;
+      const vx = Math.round(VS / 2 + cb * vecScale), vy = Math.round(VS / 2 - cr * vecScale);
+      if (vx >= 0 && vx < VS && vy >= 0 && vy < VS) {
+        const v = vy * VS + vx;
+        vecN[v] += w; vecR[v] += R * w; vecG[v] += G * w; vecB[v] += B * w;
+      }
+      const ire = (Y / 255) * 100;
+      const band = FALSE_COLOR_BANDS.findIndex((b) => ire >= b.from && ire < b.to);
+      bandShare[band < 0 ? FALSE_COLOR_BANDS.length - 1 : band] += w;
+    }
+  }
+  if (total === 0) return null;
+
+  const tiles = which.filter((n) => (SCOPE_NAMES as readonly string[]).includes(n));
+  const cols = tiles.length > 4 ? 3 : 2;
+  const rows = Math.ceil(tiles.length / cols);
+  const { canvas: panel, ctx } = canvasFrom(cols * TW, rows * (TH + LABEL));
+  ctx.fillStyle = '#101010';
+  ctx.fillRect(0, 0, panel.width, panel.height);
+  ctx.font = '12px sans-serif';
+  const hLine = (ox: number, oy: number, v01: number, color = 'rgba(255,255,255,0.18)', width = TW) => {
+    const y = oy + (1 - v01) * (TH - 1);
+    ctx.strokeStyle = color; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(ox, y); ctx.lineTo(ox + width, y); ctx.stroke();
+  };
+  // Density plots: brightness follows the square root of the count so thin traces stay visible.
+  const density = (arr: Float32Array, width: number, ox: number, oy: number, rgb: [number, number, number]) => {
+    let peak = 0;
+    for (let k = 0; k < arr.length; k++) if (arr[k] > peak) peak = arr[k];
+    const img = ctx.createImageData(width, TH);
+    for (let k = 0; k < arr.length; k++) {
+      if (arr[k] <= 0) continue;
+      const a = Math.min(1, Math.sqrt(arr[k] / (peak * 0.35)));
+      img.data[k * 4] = rgb[0]; img.data[k * 4 + 1] = rgb[1]; img.data[k * 4 + 2] = rgb[2]; img.data[k * 4 + 3] = Math.round(a * 255);
+    }
+    const tmp = canvasFrom(width, TH);
+    tmp.ctx.putImageData(img, 0, 0);
+    ctx.drawImage(tmp.canvas, ox, oy);
+  };
+  const fitImage = (pixels: Uint8ClampedArray<ArrayBuffer>, ox: number, oy: number) => {
+    const tmp = canvasFrom(W, H);
+    tmp.ctx.putImageData(new ImageData(pixels, W, H), 0, 0);
+    const k = Math.min(TW / W, TH / H);
+    ctx.drawImage(tmp.canvas, ox + (TW - W * k) / 2, oy + (TH - H * k) / 2, W * k, H * k);
+  };
+  const histBars = (hists: Float64Array[], colors: string[], ox: number, oy: number, mode: GlobalCompositeOperation) => {
+    ctx.globalCompositeOperation = mode;
+    hists.forEach((h, n) => {
+      let cap = 0;
+      for (let k = 2; k < 254; k++) cap = Math.max(cap, h[k]);
+      cap = cap || 1;
+      ctx.fillStyle = colors[n];
+      for (let k = 0; k < 256; k++) {
+        const bar = Math.min(1, Math.sqrt(h[k] / cap)) * (TH - 4);
+        ctx.fillRect(ox + (k / 256) * TW, oy + TH - bar, TW / 256 + 0.6, bar);
+      }
+    });
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    for (const q of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(ox + q * TW, oy); ctx.lineTo(ox + q * TW, oy + TH); ctx.stroke(); }
+  };
+
+  tiles.forEach((name, n) => {
+    const ox = (n % cols) * TW, oy = Math.floor(n / cols) * (TH + LABEL) + LABEL;
+    ctx.fillStyle = '#dcdcdc';
+    ctx.fillText({ histogram: 'Histogram (luma)', rgb_histogram: 'RGB histogram', waveform: 'Waveform (luma)', parade: 'RGB parade', vectorscope: 'Vectorscope', false_color: 'False colour', luma: 'Luma monitor' }[name] ?? name, ox + 6, oy - 6);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(ox, oy, TW, TH);
+    if (name === 'histogram') {
+      histBars([lumaHist], ['#d8d8d8'], ox, oy, 'source-over');
+    } else if (name === 'rgb_histogram') {
+      histBars(chan, ['rgb(255,40,40)', 'rgb(40,255,40)', 'rgb(60,90,255)'], ox, oy, 'lighter');
+    } else if (name === 'waveform') {
+      density(wave, TW, ox, oy, [120, 255, 140]);
+      for (const q of [0, 0.25, 0.5, 0.75, 1]) hLine(ox, oy, q);
+    } else if (name === 'parade') {
+      density(parade[0], PW, ox, oy, [255, 70, 70]);
+      density(parade[1], PW, ox + PW, oy, [70, 255, 70]);
+      density(parade[2], PW, ox + 2 * PW, oy, [90, 120, 255]);
+      for (const q of [0, 0.25, 0.5, 0.75, 1]) hLine(ox, oy, q);
+    } else if (name === 'vectorscope') {
+      const cx = ox + TW / 2, cy = oy + TH / 2;
+      const img = ctx.createImageData(VS, VS);
+      let peak = 0;
+      for (let k = 0; k < vecN.length; k++) if (vecN[k] > peak) peak = vecN[k];
+      for (let k = 0; k < vecN.length; k++) {
+        if (vecN[k] <= 0) continue;
+        const r = vecR[k] / vecN[k], g = vecG[k] / vecN[k], b = vecB[k] / vecN[k];
+        const m = Math.max(r, g, b, 1);
+        img.data[k * 4] = (r / m) * 255; img.data[k * 4 + 1] = (g / m) * 255; img.data[k * 4 + 2] = (b / m) * 255;
+        img.data[k * 4 + 3] = Math.round(Math.min(1, 0.35 + Math.sqrt(vecN[k] / (peak * 0.3))) * 255);
+      }
+      const tmp = canvasFrom(VS, VS);
+      tmp.ctx.putImageData(img, 0, 0);
+      ctx.drawImage(tmp.canvas, ox + (TW - VS) / 2, oy);
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1;
+      for (const c of [0.1, 0.2, 0.3, 0.4]) { ctx.beginPath(); ctx.arc(cx, cy, c * vecScale, 0, Math.PI * 2); ctx.stroke(); }
+      ctx.beginPath(); ctx.moveTo(cx - VS / 2, cy); ctx.lineTo(cx + VS / 2, cy); ctx.moveTo(cx, cy - VS / 2); ctx.lineTo(cx, cy + VS / 2); ctx.stroke();
+      const a = (SKIN_LINE_DEG * Math.PI) / 180;
+      ctx.strokeStyle = 'rgba(255,190,120,0.9)';
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * VS / 2, cy - Math.sin(a) * VS / 2); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,190,120,0.95)'; ctx.fillText('skin', cx + Math.cos(a) * (VS / 2 - 4) - 6, cy - Math.sin(a) * (VS / 2 - 4) + 12);
+      const targets: Array<[string, number, number, number]> = [['R', 1, 0, 0], ['Y', 1, 1, 0], ['G', 0, 1, 0], ['C', 0, 1, 1], ['B', 0, 0, 1], ['M', 1, 0, 1]];
+      for (const [label, r, g, b] of targets) {
+        const Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const tx = cx + ((b - Y) / 1.8556) * 0.75 * vecScale, ty = cy - ((r - Y) / 1.5748) * 0.75 * vecScale;
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.strokeRect(tx - 5, ty - 5, 10, 10);
+        ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.fillText(label, tx + 7, ty - 6);
+      }
+    } else if (name === 'false_color' || name === 'luma') {
+      const out = new Uint8ClampedArray(W * H * 4);
+      for (let px = 0; px < W * H; px++) {
+        const i = px * 4;
+        const Y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+        let rgb: [number, number, number] = [Y, Y, Y];
+        if (name === 'false_color') {
+          const ire = (Y / 255) * 100;
+          const band = FALSE_COLOR_BANDS.find((b) => ire >= b.from && ire < b.to) ?? FALSE_COLOR_BANDS[FALSE_COLOR_BANDS.length - 1];
+          rgb = band.rgb[0] + band.rgb[1] + band.rgb[2] === 0 ? [Y * 0.55, Y * 0.55, Y * 0.55] : band.rgb;
+        }
+        const dim = 0.2 + 0.8 * Math.min(1, Math.max(0, weightOf(px) * 1.2));
+        out[i] = rgb[0] * dim; out[i + 1] = rgb[1] * dim; out[i + 2] = rgb[2] * dim; out[i + 3] = 255;
+      }
+      fitImage(out, ox, oy);
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.strokeRect(ox + 0.5, oy + 0.5, TW - 1, TH - 1);
+  });
+
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  const meanCb = sumCb / total, meanCr = sumCr / total;
+  const angle = ((Math.atan2(meanCr, meanCb) * 180) / Math.PI + 360) % 360;
+  return {
+    canvas: panel,
+    false_color_share_pct: Object.fromEntries(FALSE_COLOR_BANDS.map((b, k) => [b.name, round1((bandShare[k] / total) * 100)])),
+    vectorscope: {
+      mean_angle_deg: round1(angle),
+      mean_chroma: Math.round(Math.hypot(meanCb, meanCr) * 1000) / 1000,
+      skin_line_offset_deg: round1(((angle - SKIN_LINE_DEG + 540) % 360) - 180),
+      note: 'angle counter-clockwise from +Cb (blue); red sits near 103, yellow near 175, the skin line is drawn at 123; chroma 0 is neutral grey, 0.4 is the outer ring',
+    },
+  };
+};
+
 // Photo quality measurement (assess_photos). Sharpness is the mean squared Laplacian of the luminance of
 // a 1200 px frame: the more fine detail, the higher. The values only compare photos measured the same way.
 // When faces are measured the frame is 2000 px, so a small face still has enough pixels to tell sharp from soft.
@@ -1041,7 +1289,8 @@ export function useMcpBridge(handlers: McpHandlers) {
     // Where the mask lands and how the pixels inside and outside it look, as numbers.
     const maskReport = (base: ImageBitmap, overlay: ImageBitmap | null) => {
       const cov = coverageOf(overlay, base.width, base.height);
-      const baseCanvas = smallCanvas(base, 0, 0, base.width, base.height, base.width);
+      // The side limit is the longer edge: with the width a portrait frame would shrink and drift off its weights.
+      const baseCanvas = smallCanvas(base, 0, 0, base.width, base.height, Math.max(base.width, base.height));
       return {
         ...cov.summary,
         inside_mask: statsOf(baseCanvas, cov.weights),
@@ -1059,6 +1308,90 @@ export function useMcpBridge(handlers: McpHandlers) {
       base.close();
       overlay?.close();
       return result;
+    };
+
+    // One region for measure_regions and auto_grade: a mask of the active photo, the face model, a rectangle or the
+    // whole frame (optionally its outside). Returns a render of the current edit in the frame the region lives in
+    // (`bitmap`, the caller closes it), the per-pixel weights that cut the region out of that frame, and a description.
+    // A face region lives in the uncropped frame because the face model works on it; the others in the cropped one.
+    type Rect = { x: number; y: number; width: number; height: number };
+    const resolveRegion = async (spec: any, n: number, image: ImageFile, adjustments: Adjustments, maxDim: number) => {
+      const given = [spec.mask_id ? 1 : 0, spec.face ? 1 : 0, spec.region ? 1 : 0].reduce((a, b) => a + b, 0);
+      if (given > 1) fail(`region ${n + 1}: give only one of mask_id, face or region`);
+      const info: Record<string, any> = {};
+      let bitmap: ImageBitmap;
+      let weights: Float32Array | null = null;
+      let rect: Rect | null = null;
+      let kind: 'frame' | 'face' = 'frame';
+      if (spec.mask_id) {
+        const { base, overlay } = await overlayParts(image.path, spec.mask_id, maxDim);
+        const cov = coverageOf(overlay, base.width, base.height);
+        bitmap = base;
+        weights = cov.weights;
+        Object.assign(info, { name: spec.name ?? spec.mask_id, source: `mask ${spec.mask_id}`, coverage_pct: cov.summary.coverage_pct });
+        if (cov.summary.empty) info.warning = 'the mask is empty here, so the numbers describe nothing';
+        overlay?.close();
+      } else if (spec.face) {
+        const s = activeReady(image.path);
+        const adj = editor().adjustments as Adjustments;
+        const found = await invoke<Record<string, any>>(Invokes.GenerateAiFaceMask, {
+          jsAdjustments: getTransformAdjustments(adj),
+          path: s.path,
+          parts: FACE_REGION_PARTS,
+          flipHorizontal: adj.flipHorizontal,
+          flipVertical: adj.flipVertical,
+          orientationSteps: adj.orientationSteps,
+          rotation: adj.rotation,
+          taskId: `measure-${uuidv4()}`,
+        });
+        if (found.noResult || !found.maskDataBase64) fail(`region ${n + 1}: no face found (${found.noResult ?? 'no mask'})`);
+        kind = 'face';
+        bitmap = await render(s.path, { ...adj, crop: null, aspectRatio: INITIAL_ADJUSTMENTS.aspectRatio } as Adjustments, maxDim);
+        const maskBitmap = await createImageBitmap(await (await fetch(found.maskDataBase64)).blob());
+        if (Math.abs(maskBitmap.width / maskBitmap.height - bitmap.width / bitmap.height) > 0.03) {
+          bitmap.close();
+          maskBitmap.close();
+          fail(`region ${n + 1}: the face mask and the photo do not line up (rotated or odd aspect)`);
+        }
+        const g = canvasFrom(bitmap.width, bitmap.height);
+        g.ctx.drawImage(maskBitmap, 0, 0, bitmap.width, bitmap.height);
+        const px = g.ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+        weights = new Float32Array(bitmap.width * bitmap.height);
+        let on = 0;
+        for (let i = 0; i < weights.length; i++) {
+          weights[i] = px[i * 4] / 255;
+          on += weights[i];
+        }
+        Object.assign(info, { name: spec.name ?? 'face', source: 'face model (skin, brows, eyes, lips, nose)', coverage_pct: Math.round((on / weights.length) * 1000) / 10 });
+        maskBitmap.close();
+      } else {
+        bitmap = await render(image.path, adjustments, maxDim);
+        rect = spec.region ?? null;
+        Object.assign(info, { name: spec.name ?? (rect ? 'rectangle' : 'frame'), source: rect ? 'rectangle' : 'whole frame' });
+      }
+      // `outside` flips masks and faces; a rectangle or the whole frame has no outside to measure.
+      const invert = !!spec.outside && !rect && (!!spec.mask_id || !!spec.face);
+      if (invert) {
+        info.source = `outside of ${info.source}`;
+        if (typeof info.coverage_pct === 'number') info.coverage_pct = Math.round((100 - info.coverage_pct) * 10) / 10;
+        if (spec.name === undefined) info.name = `outside ${info.name}`;
+      }
+      return { info, bitmap, weights, rect, invert, kind };
+    };
+
+    // The region's pixels cut out of a render made in its frame (see resolveRegion), at the size its weights have.
+    const regionPixels = (res: { rect: Rect | null; weights: Float32Array | null }, bitmap: ImageBitmap) => {
+      const r = res.rect;
+      let canvas: HTMLCanvasElement;
+      if (r) {
+        const sx = Math.round(r.x * bitmap.width), sy = Math.round(r.y * bitmap.height);
+        const sw = Math.max(1, Math.round(r.width * bitmap.width)), sh = Math.max(1, Math.round(r.height * bitmap.height));
+        canvas = smallCanvas(bitmap, sx, sy, sw, sh, 640);
+      } else {
+        canvas = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, Math.max(bitmap.width, bitmap.height));
+      }
+      if (res.weights && canvas.width * canvas.height !== res.weights.length) fail('The render and the region differ in size; repeat the call');
+      return canvas;
     };
 
     // AI silhouette of the dress, then cleaned with the photo's own pixels (see cleanDress).
@@ -2506,6 +2839,304 @@ export function useMcpBridge(handlers: McpHandlers) {
           out.luma_grid_3x3 = lumaGrid(small);
           bitmap.close();
           return out;
+        }
+
+        case 'measure': {
+          // Histogram-level numbers per region (mask, face, rectangle, or the outside of a mask), side by side.
+          const image = entryFor(args.path);
+          const maxDim = Math.min(1200, Math.max(200, Number(args.max_dimension) || 600));
+          const specs: any[] = Array.isArray(args.regions) && args.regions.length ? args.regions : [{ name: 'frame' }];
+          if (specs.length > 8) fail('measure_regions takes at most 8 regions');
+          const adjustments = await adjustmentsFor(image.path);
+          const rows: any[] = [];
+          const scopeNames: string[] = args.scopes === undefined || args.scopes === null
+            ? []
+            : (Array.isArray(args.scopes) ? args.scopes : [args.scopes]).flatMap((s: unknown) => (s === 'all' ? [...SCOPE_NAMES] : [String(s)]));
+          const unknownScope = scopeNames.find((s) => !(SCOPE_NAMES as readonly string[]).includes(s));
+          if (unknownScope) fail(`unknown scope "${unknownScope}"; use ${SCOPE_NAMES.join(', ')} or all`);
+          let scopeInput: { canvas: HTMLCanvasElement; weights: Float32Array | null; invert: boolean } | null = null;
+          for (let n = 0; n < specs.length; n++) {
+            const res = await resolveRegion(specs[n] ?? {}, n, image, adjustments, maxDim);
+            const canvas = regionPixels(res, res.bitmap);
+            res.bitmap.close();
+            const row: Record<string, any> = { ...res.info };
+            row.stats = statsOf(canvas, res.weights, res.invert);
+            row.detail = regionDetail(canvas, res.weights, res.invert);
+            if (n === 0) scopeInput = { canvas, weights: res.weights, invert: res.invert };
+            if (!row.stats) row.warning = row.warning ?? 'no pixels in this region';
+            rows.push(row);
+          }
+          // Differences against the first region: what a grading step needs to equalise or separate.
+          const first = rows[0];
+          const relative = rows.slice(1).map((r) => {
+            if (!first?.detail || !r.detail) return { name: r.name, vs: first?.name, note: 'a region is empty' };
+            const hueGap = ((r.detail.hue_deg - first.detail.hue_deg + 540) % 360) - 180;
+            return {
+              name: r.name,
+              vs: first.name,
+              exposure_stops: Math.round((r.detail.exposure_stops - first.detail.exposure_stops) * 10) / 10,
+              luma_p50: r.stats.luminance.p50 - first.stats.luminance.p50,
+              warm_minus_cool: Math.round((r.stats.warm_minus_cool - first.stats.warm_minus_cool) * 10) / 10,
+              saturation_pct: Math.round((r.stats.saturation_pct - first.stats.saturation_pct) * 10) / 10,
+              hue_deg: Math.round(hueGap * 10) / 10,
+            };
+          });
+          const result: Record<string, unknown> = {
+            path: relPath(root, image.path),
+            revision: revisionOf(adjustments),
+            regions: rows,
+            relative_to_first: relative,
+            note: 'exposure_stops is linear light against middle grey (0); hue_deg is the Lab hue of the median colour (skin sits near 40-70)',
+          };
+          if (scopeNames.length && scopeInput) {
+            const drawn = drawScopes(scopeInput.canvas, scopeInput.weights, scopeInput.invert, scopeNames);
+            if (!drawn) {
+              result.scopes_warning = 'the first region has no pixels, so no scopes were drawn';
+            } else {
+              result.scopes = { of: rows[0]?.name, drawn: scopeNames, false_color_share_pct: drawn.false_color_share_pct, vectorscope: drawn.vectorscope };
+              result.jpeg = await canvasJpeg(drawn.canvas);
+            }
+          }
+          return result;
+        }
+
+        case 'auto_grade': {
+          // Closed loop. Each round renders a candidate, measures the regions and moves the sliders toward the
+          // targets; the photo is written once, at the end, and the result is measured again from the saved edit.
+          const image = entryFor(args.path);
+          activeReady(args.path);
+          const maxDim = Math.min(1200, Math.max(200, Number(args.max_dimension) || 600));
+          const specs: any[] = Array.isArray(args.steps) ? args.steps : [];
+          if (specs.length === 0) fail('steps must list at least one step');
+          if (specs.length > 6) fail('auto_grade takes at most 6 steps');
+          const maxRounds = Math.min(10, Math.max(2, Math.round(Number(args.max_rounds) || 6)));
+          const dryRun = args.dry_run === true;
+          const live = editor().adjustments as Adjustments;
+          const uncropped = (a: Adjustments) => ({ ...a, crop: null, aspectRatio: INITIAL_ADJUSTMENTS.aspectRatio }) as Adjustments;
+          const roundTo = (v: number, digits: number) => Math.round(v * 10 ** digits) / 10 ** digits;
+
+          type Metric = 'luma_p50' | 'stops' | 'warm' | 'green' | 'saturation';
+          type Reading = Record<Metric, number>;
+          type Slot = { key: string; maskId: string | null; knob: Knob; make: (value: number) => Knob; start: number; digits: number; limit: [number, number] };
+          type Goal = { metric: Metric; label: string; want: number | null; vs?: { step: string; delta: number }; tol: number; slot: Slot };
+          type Planned = { name: string; res: Awaited<ReturnType<typeof resolveRegion>>; goals: Goal[]; slots: Slot[]; deps: Planned[]; info: Record<string, any> };
+
+          const planned: Planned[] = [];
+          const taken = new Set<string>();
+          const numberOf = (n: number, key: string, v: unknown) => {
+            if (typeof v !== 'number' || !Number.isFinite(v)) fail(`step ${n + 1}: ${key} must be a number`);
+            return v as number;
+          };
+          for (const [n, spec] of specs.entries()) {
+            const target = spec?.target;
+            if (!isPlainObject(target) || Object.keys(target).length === 0) {
+              fail(`step ${n + 1}: target is required (luma_p50, exposure_stops, vs, warm_minus_cool, green_minus_magenta or saturation_pct)`);
+            }
+            const known = ['luma_p50', 'exposure_stops', 'vs', 'warm_minus_cool', 'green_minus_magenta', 'saturation_pct'];
+            const unknown = Object.keys(target).find((k) => !known.includes(k));
+            if (unknown) fail(`step ${n + 1}: unknown target "${unknown}"; use ${known.join(', ')}`);
+            if (['luma_p50', 'exposure_stops', 'vs'].filter((k) => target[k] !== undefined).length > 1) {
+              fail(`step ${n + 1}: give only one of luma_p50, exposure_stops or vs`);
+            }
+            const res = await resolveRegion(spec, n, image, live, maxDim);
+            res.bitmap.close();
+            const name = String(spec.name ?? res.info.name);
+            if (planned.some((p) => p.name === name)) fail(`step ${n + 1}: the name "${name}" is used twice; give each step its own name`);
+            const applyTo: string = typeof spec.apply_to === 'string' && spec.apply_to ? spec.apply_to : spec.mask_id && !spec.outside ? spec.mask_id : 'global';
+            if (applyTo !== 'global') findMask(applyTo);
+            const tol = isPlainObject(spec.tolerance) ? (spec.tolerance as Record<string, unknown>) : {};
+            const tolOf = (key: string, fallback: number) => (typeof tol[key] === 'number' && (tol[key] as number) > 0 ? (tol[key] as number) : fallback);
+            const slots: Slot[] = [];
+            const goals: Goal[] = [];
+            const deps: Planned[] = [];
+            const slotFor = (key: string, gain: number, limit: [number, number], maxStep: number, digits: number) => {
+              const have = slots.find((x) => x.key === key);
+              if (have) return have;
+              const id = `${applyTo}:${key}`;
+              if (taken.has(id)) {
+                fail(`step ${n + 1} ("${name}") needs the ${key} slider of ${applyTo === 'global' ? 'the whole photo' : `mask ${applyTo}`}, but another step already moves it. Give this step its own mask with apply_to (add_mask first), so each slider belongs to one step`);
+              }
+              taken.add(id);
+              const start = applyTo === 'global' ? Number((live as any)[key] ?? 0) : Number((findMask(applyTo).adjustments as any)?.[key] ?? 0);
+              const make = (value: number) => new Knob(value, limit[0], limit[1], gain, maxStep);
+              const slot: Slot = { key, maskId: applyTo === 'global' ? null : applyTo, knob: make(start), make, start, digits, limit };
+              slots.push(slot);
+              return slot;
+            };
+            const EXPOSURE: [number, number] = [-3, 3];
+            if (target.luma_p50 !== undefined) {
+              goals.push({ metric: 'luma_p50', label: 'luminance p50', want: numberOf(n, 'luma_p50', target.luma_p50), tol: tolOf('luma', 3), slot: slotFor('exposure', 35, EXPOSURE, 1.2, 2) });
+            }
+            if (target.exposure_stops !== undefined) {
+              goals.push({ metric: 'stops', label: 'exposure (stops)', want: numberOf(n, 'exposure_stops', target.exposure_stops), tol: tolOf('stops', 0.08), slot: slotFor('exposure', 1, EXPOSURE, 1.2, 2) });
+            }
+            if (target.vs !== undefined) {
+              const v = target.vs as any;
+              const ref = planned.find((p) => p.name === v?.step);
+              if (!ref) fail(`step ${n + 1}: vs.step must name an earlier step`);
+              const delta = numberOf(n, 'vs.exposure_stops', v.exposure_stops);
+              deps.push(ref!);
+              goals.push({ metric: 'stops', label: `exposure vs ${ref!.name} (stops)`, want: null, vs: { step: ref!.name, delta }, tol: tolOf('stops', 0.08), slot: slotFor('exposure', 1, EXPOSURE, 1.2, 2) });
+            }
+            if (target.warm_minus_cool !== undefined) {
+              goals.push({ metric: 'warm', label: 'warm minus cool (R-B)', want: numberOf(n, 'warm_minus_cool', target.warm_minus_cool), tol: tolOf('warm', 3), slot: slotFor('temperature', 1.2, [-60, 60], 10, 0) });
+            }
+            if (target.green_minus_magenta !== undefined) {
+              goals.push({ metric: 'green', label: 'green minus magenta', want: numberOf(n, 'green_minus_magenta', target.green_minus_magenta), tol: tolOf('green', 2.5), slot: slotFor('tint', -0.8, [-60, 60], 10, 0) });
+            }
+            if (target.saturation_pct !== undefined) {
+              goals.push({ metric: 'saturation', label: 'saturation %', want: numberOf(n, 'saturation_pct', target.saturation_pct), tol: tolOf('saturation', 3), slot: slotFor('saturation', 0.25, [-60, 60], 12, 0) });
+            }
+            planned.push({ name, res, goals, slots, deps, info: res.info });
+          }
+          const byName = (name: string) => planned.find((p) => p.name === name)!;
+          const allSlots = planned.flatMap((p) => p.slots);
+
+          // The photo as it would be with every slider at the value the loop holds now.
+          const candidate = (): Adjustments => {
+            const out: any = { ...live };
+            const masks = ((live as any).masks ?? []).map((m: any) => ({ ...m, adjustments: { ...m.adjustments } }));
+            for (const slot of allSlots) {
+              const value = roundTo(slot.knob.value, slot.digits);
+              if (slot.maskId) {
+                const m = masks.find((x: any) => x.id === slot.maskId);
+                if (m) m.adjustments[slot.key] = value;
+              } else {
+                out[slot.key] = value;
+              }
+            }
+            out.masks = masks;
+            return out as Adjustments;
+          };
+
+          // One render per frame, then the figures of each wanted region.
+          const measure = async (wanted: Planned[], adjustments: Adjustments) => {
+            const frames = new Map<string, ImageBitmap>();
+            const readings = new Map<Planned, Reading>();
+            try {
+              for (const p of wanted) {
+                let bitmap = frames.get(p.res.kind);
+                if (!bitmap) {
+                  bitmap = await render(image.path, p.res.kind === 'face' ? uncropped(adjustments) : adjustments, maxDim);
+                  frames.set(p.res.kind, bitmap);
+                }
+                const canvas = regionPixels(p.res, bitmap);
+                const st = statsOf(canvas, p.res.weights, p.res.invert);
+                const dt = regionDetail(canvas, p.res.weights, p.res.invert);
+                if (!st || !dt) fail(`"${p.name}": the region has no pixels, so there is nothing to measure`);
+                const [r, g, b] = st!.mean_rgb;
+                readings.set(p, { luma_p50: st!.luminance.p50, stops: dt!.exposure_stops, warm: st!.warm_minus_cool, green: g - (r + b) / 2, saturation: st!.saturation_pct });
+              }
+            } finally {
+              frames.forEach((bitmap) => bitmap.close());
+            }
+            return readings;
+          };
+          const goalWant = (g: Goal, readings: Map<Planned, Reading>) => (g.vs ? readings.get(byName(g.vs.step))!.stops + g.vs.delta : (g.want as number));
+
+          // Brings one step to its targets: measure, nudge, measure again. The best round is kept, not the last.
+          const solve = async (p: Planned) => {
+            const needs = [p, ...p.deps];
+            let best: { score: number; values: number[] } | null = null;
+            let rounds = 0;
+            let reached = false;
+            for (let round = 0; round < maxRounds; round++) {
+              const readings = await measure(needs, candidate());
+              rounds++;
+              const mine = readings.get(p)!;
+              const errs = p.goals.map((g) => ({ g, got: mine[g.metric], want: goalWant(g, readings) }));
+              const score = errs.reduce((a, e) => a + Math.abs(e.got - e.want) / e.g.tol, 0);
+              if (!best || score < best.score) best = { score, values: p.slots.map((x) => x.knob.value) };
+              if (errs.every((e) => Math.abs(e.got - e.want) <= e.g.tol)) {
+                reached = true;
+                break;
+              }
+              if (round === maxRounds - 1) break;
+              const exposure = p.slots.find((x) => x.key === 'exposure');
+              const before = exposure?.knob.value ?? 0;
+              for (const e of errs) if (e.g.slot.key === 'exposure') e.g.slot.knob.step(e.got, e.want);
+              // The colour sliders only learn their own response when exposure did not move much in the same step.
+              const calm = Math.abs((exposure?.knob.value ?? 0) - before) < 0.3;
+              for (const e of errs) if (e.g.slot.key !== 'exposure') e.g.slot.knob.step(e.got, e.want, 0.65, calm);
+            }
+            const keep = best!;
+            p.slots.forEach((slot, i) => {
+              if (slot.knob.value !== keep.values[i]) slot.knob = slot.make(keep.values[i]);
+            });
+            return { rounds, reached };
+          };
+
+          const spent = new Map<Planned, number>();
+          // A second pass: a later step that moves a slider of the whole photo can shift an earlier step.
+          for (let pass = 0; pass < 2; pass++) {
+            for (const p of planned) {
+              const out = await solve(p);
+              spent.set(p, (spent.get(p) ?? 0) + out.rounds);
+            }
+          }
+
+          const changed = allSlots.filter((slot) => roundTo(slot.knob.value, slot.digits) !== roundTo(slot.start, slot.digits));
+          let write: Record<string, unknown> | undefined;
+          if (!dryRun && changed.length > 0) {
+            const globalPatch: Record<string, number> = {};
+            const maskPatches = new Map<string, Record<string, number>>();
+            for (const slot of changed) {
+              const value = roundTo(slot.knob.value, slot.digits);
+              if (slot.maskId) maskPatches.set(slot.maskId, { ...(maskPatches.get(slot.maskId) ?? {}), [slot.key]: value });
+              else globalPatch[slot.key] = value;
+            }
+            const writes: unknown[] = [];
+            if (Object.keys(globalPatch).length) {
+              writes.push(await handle('set_adjustments', { path: image.path, root, roots: args.roots, patch: globalPatch }));
+            }
+            for (const [mask_id, adjustments] of maskPatches) {
+              writes.push(await handle('update_mask', { path: image.path, root, roots: args.roots, mask_id, adjustments }));
+            }
+            write = { saved: writes.every((w: any) => w?.saved !== false), writes: writes.length };
+          }
+
+          // What the edit measures like now: the saved photo, or the candidate when nothing was written.
+          const finalAdjustments = dryRun || changed.length === 0 ? candidate() : (editor().adjustments as Adjustments);
+          const final = await measure(planned, finalAdjustments);
+          const rows = planned.map((p) => {
+            const readings = final.get(p)!;
+            const goals = p.goals.map((g) => {
+              const want = goalWant(g, final);
+              const got = readings[g.metric];
+              const ok = Math.abs(got - want) <= g.tol;
+              return { goal: g.label, wanted: roundTo(want, 2), got: roundTo(got, 2), tolerance: g.tol, ok };
+            });
+            const limited = p.slots
+              .filter((slot) => slot.knob.value <= slot.limit[0] + 1e-6 || slot.knob.value >= slot.limit[1] - 1e-6)
+              .map((slot) => `${slot.key} is at its limit (${slot.limit[0]}..${slot.limit[1]}); the target may be out of reach this way`);
+            return {
+              name: p.name,
+              region: p.info.source,
+              coverage_pct: p.info.coverage_pct,
+              reached: goals.every((x) => x.ok),
+              rounds: spent.get(p) ?? 0,
+              goals,
+              sets: p.slots.map((slot) => ({
+                slider: slot.maskId ? `mask ${slot.maskId} ${slot.key}` : slot.key,
+                from: roundTo(slot.start, slot.digits),
+                to: roundTo(slot.knob.value, slot.digits),
+              })),
+              ...(limited.length ? { warnings: limited } : {}),
+              ...(p.info.warning ? { region_warning: p.info.warning } : {}),
+            };
+          });
+          return {
+            path: relPath(root, image.path),
+            ok: rows.every((x) => x.reached),
+            dry_run: dryRun,
+            applied: !dryRun && changed.length > 0,
+            ...(changed.length === 0 ? { note: 'Every target was already met; nothing was changed.' } : {}),
+            ...(write ? { write } : {}),
+            revision: revisionOf(editor().adjustments),
+            steps: rows,
+            how_to_read:
+              'Figures come from the render of the edit itself. A step that did not reach its target lists what limited it. Look at the picture too (preview_photo, or measure_regions with scopes): numbers do not judge taste. undo reverts the written change.',
+          };
         }
 
         case 'transform': {

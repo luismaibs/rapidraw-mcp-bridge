@@ -493,6 +493,57 @@ struct Analyze {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = flatten_schema)]
+struct Measure {
+    path: String,
+    /// Up to 8 regions to measure side by side. Each has an optional `name` and ONE source: `mask_id` (a mask of the
+    /// active photo), `face: true` (the face model: skin, brows, eyes, lips, nose; active photo), or `region`
+    /// (fractions {x, y, width, height}, each 0-1). Add `outside: true` to a mask_id or face region to measure
+    /// everything except it (for example the background around the face). Omit regions for the whole frame.
+    /// The first region is the reference of the `relative_to_first` block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    regions: Option<Vec<Value>>,
+    /// Also draw a panel of grading scopes for the FIRST region and return it as an image: any of "histogram",
+    /// "rgb_histogram", "waveform", "parade" (RGB parade), "vectorscope", "false_color", "luma", or "all".
+    /// The reply also carries the false-colour shares and the vectorscope angle against the skin line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<String>>,
+    /// Analysis resolution, longest side 200-1200 (default 600).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
+struct AutoGrade {
+    /// The active photo (open_photo first).
+    path: String,
+    /// Up to 6 steps, done in order. Each step is a region (same fields as measure_regions: `mask_id`, `face: true`
+    /// or `region`, with `outside: true` for everything but it) plus:
+    /// - `name`: how later steps refer to it.
+    /// - `target`: what its pixels should measure. Any of `luma_p50` (0-255), `exposure_stops` (linear light, 0 = middle
+    ///   grey), `vs` ({step, exposure_stops}: this many stops from an EARLIER step, for example the background -1.2 against
+    ///   the face), `warm_minus_cool` (R-B, 0 = neutral), `green_minus_magenta` (G-(R+B)/2, 0 = neutral), `saturation_pct`.
+    ///   Give at most one of luma_p50, exposure_stops and vs.
+    /// - `apply_to`: where the sliders move: "global" or the id of a mask of the photo. Default: the step's own mask when
+    ///   its region is a mask, otherwise global. Two steps cannot move the same slider: a background step needs its own
+    ///   mask (add_mask first) so it does not move the face.
+    /// - `tolerance`: optional {stops, luma, warm, green, saturation} overriding the defaults (0.08, 3, 3, 2.5, 3).
+    steps: Vec<Value>,
+    /// Compute and report what it would set, without writing anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+    /// Most rounds per step and pass, 2-10 (default 6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_rounds: Option<u32>,
+    /// Analysis resolution, longest side 200-1200 (default 600).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = flatten_schema)]
 struct Transform {
     path: String,
     /// Quarter turns clockwise, 0-3 (absolute, not cumulative).
@@ -904,7 +955,7 @@ impl Editor {
         match self.exchange(op, params).await {
             // An editor opened before this operation existed does not know it; the protocol number did not change
             // on purpose, so everything else keeps working with that editor.
-            Err(message) if message == "Unknown operation" && matches!(op, "look" | "match_style" | "style_photo" | "review_set") => CallToolResult::error(vec![ContentBlock::text(
+            Err(message) if message == "Unknown operation" && matches!(op, "look" | "match_style" | "style_photo" | "review_set" | "measure" | "auto_grade") => CallToolResult::error(vec![ContentBlock::text(
                 "[editor_outdated] The open editor was started before this tool existed. Everything else works; to use this one, ask the user to close and reopen MCP RapidRAW when it suits them (do not restart it yourself).",
             )]),
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
@@ -1074,6 +1125,14 @@ impl Editor {
     async fn analyze_photo(&self, Parameters(p): Parameters<Analyze>) -> CallToolResult {
         self.run("analyze", p).await
     }
+    #[tool(description = "Measure regions of the current edit like a histogram panel, side by side: for each region a 32-bin luminance histogram, per-channel percentiles, exposure in stops (linear light, 0 = middle grey), median colour (Lab, chroma, hue angle: skin sits near 40-70) plus the usual stats, and a relative_to_first block with the differences against the first region (exposure in stops, luminance, warm/cool, saturation, hue). Regions are masks, the face (face: true), rectangles, or the outside of a mask or face (outside: true). With scopes it also returns an image of the grading scopes (histogram, RGB histogram, waveform, RGB parade, vectorscope with the skin line, false colour, luma monitor) for the first region, plus the false-colour shares and the vectorscope angle against the skin line. Use it to set a face to a target level, then set the background a number of stops below it, and to check the result with numbers and scopes instead of by eye.")]
+    async fn measure_regions(&self, Parameters(p): Parameters<Measure>) -> CallToolResult {
+        self.run("measure", p).await
+    }
+    #[tool(description = "Closed-loop grading by measurement. Give the regions (face, masks, rectangles, or the outside of one) and what each should measure (luminance, exposure in stops, a number of stops against an earlier step, warm/cool, green/magenta, saturation). It renders candidates, measures the regions like measure_regions, moves the sliders (exposure, temperature, tint, saturation, of the whole photo or of a mask) and repeats until every target is within tolerance, keeping the best round; then writes the result once and measures the saved edit again. Reports per step the targets, what was reached, the sliders set (from/to) and anything at its limit. Typical use: step 1 the face at a level, step 2 the background (its own mask, apply_to) a number of stops below the face via vs. dry_run reports without writing. It judges numbers, not taste: look at the picture after, and undo reverts it. Targets can be copied from a reference photo you like by measuring it with measure_regions.")]
+    async fn auto_grade(&self, Parameters(p): Parameters<AutoGrade>) -> CallToolResult {
+        self.run("auto_grade", p).await
+    }
     #[tool(description = "Rotate in quarter turns, flip, straighten the horizon, and crop (free fractions, aspect ratio, or clear) on the active photo. Returns the resulting crop in pixels.")]
     async fn transform_photo(&self, Parameters(p): Parameters<Transform>) -> CallToolResult {
         self.run("transform", p).await
@@ -1199,6 +1258,7 @@ impl ServerHandler for Editor {
              Failures carry a [code] such as [editor_not_open], [ui_not_responding], [ui_reloaded] or [version_mismatch]: it says what to fix. \
              If you cannot see images, use analyze_photo (numbers: color balance, exposure, clipping, mask coverage and the colors inside vs outside a mask) \
              and the analysis block that every preview carries. \
+             To grade by measurement like a colourist with scopes: measure_regions reads regions side by side (face, masks, the outside of either) as histograms, per-channel percentiles, level in stops and skin colour, and with scopes returns waveform, RGB parade, vectorscope, false colour and luma as one picture; auto_grade then moves the sliders in a measured loop until each region reaches its target (the face at a level, the background a number of stops below it), keeping the best round and writing once. Use dry_run to see what it would do; numbers do not judge taste, so look at the picture after. \
              Selecting a subject, learned the hard way: (1) Brush strokes placed by eye give scalloped edges and gaps; use them only to cut or touch up. \
              (2) An AI mask (ai-text) follows the real outline but often takes more than asked: the face and hair, arms, other people's clothes. \
              (3) Brush edits (add_lines) on an AI component do nothing; to cut something out, add a brush component with mode subtractive inside the same add_mask. \
