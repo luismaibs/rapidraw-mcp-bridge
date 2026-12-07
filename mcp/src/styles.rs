@@ -39,36 +39,42 @@ fn phase(title: &str, how: &str, tools: &[&str]) -> Phase {
     Phase { title: title.into(), how: how.into(), tools: tools.iter().map(|t| t.to_string()).collect() }
 }
 
-/// The built-in style: five phases, from a clean start to a pass that makes the session feel like one.
+/// The built-in style: six phases, from a clean start and a diagnosis of the whole frame (and of the whole set) to a
+/// detail pass that makes the session feel like one. Tone comes before masks, masks before colour, colour before detail.
 pub fn xmode() -> Style {
     Style {
         name: BUILTIN.into(),
-        description: "Five phases per photo: reset + AgX, parametric curves for the main subject, radial/linear masks (custom vignette and background separation), colour with colour grading and the colour mixer, and a creative pass so the whole session feels like one.".into(),
+        description: "Six phases: reset + AgX; a diagnosis of the whole frame (and of the whole set when there are several photos) with every scope before touching anything, ending in an intention agreed with the user (their wishes weighed against what is possible, or a question with options when they gave none); tone with the parametric curve and basic exposure only; a few creative masks; colour with every colour tool; and a detail and creative pass (presence, sharpening, noise, effects, vignette, grain) that makes the set one.".into(),
         phases: vec![
             phase(
                 "Phase 1: clean start with AgX",
-                "Start every photo from zero and always use the AgX tone mapper. reset_adjustments clears everything, including masks and crop; if the photo already has a crop or masks the user wants to keep, use style_photo with reset true instead (it clears tone, colour, HSL, grading and curves and keeps masks, crop and detail). Then set_adjustments {toneMapper: \"agx\"}. Nothing else yet: look at the photo with preview_photo and note what the subject is (face, people, product, object) and what its light is doing.",
-                &["reset_adjustments", "style_photo", "set_adjustments", "preview_photo"],
+                "Start every photo from zero and always use the AgX tone mapper. reset_adjustments clears everything, including masks and crop; if the photo already has a crop or masks the user wants to keep, use style_photo with reset true instead (it clears tone, colour, HSL, grading and curves and keeps masks, crop and detail settings). Then set_adjustments {toneMapper: \"agx\"}. Nothing else: no slider is touched in this phase.",
+                &["reset_adjustments", "style_photo", "set_adjustments"],
             ),
             phase(
-                "Phase 2: parametric curves on the main subject",
-                "Work out what the photo is about and make THAT look right with the parametric curve, not with the global sliders: set_adjustments {curveMode: \"parametric\", parametricCurve: {luma: {darks, shadows, lights, highlights, whiteLevel, blackLevel}}} (split1/split2/split3 move the region boundaries; red/green/blue exist for casts). For a face or people: keep skin luminance clean and open, protect the highlights on the forehead and cheeks, give the shadows depth without muddying the eyes. For a product or object: shape the light so its form and material read, with a clear highlight and a held black. Measure instead of guessing: measure_regions with the face (face: true) and the rest (outside: true) gives the histogram, the level in stops and the skin colour of each; add scopes [\"all\"] to see waveform, RGB parade, vectorscope (the skin line) and false colour. If the user has a reference photo they like, measure its face and background the same way and use those figures as the targets; otherwise keep the face where this photo's light puts it and fix only what is wrong (clipped, muddy, off the skin line). To land a level exactly, auto_grade moves the sliders until the measurement reaches the target. One or two corrections at most, then preview_photo to look.",
-                &["set_adjustments", "measure_regions", "auto_grade", "analyze_photo", "preview_photo"],
+                "Phase 2: diagnosis of the whole frame and of the whole set, then agree the goal with the user",
+                "Change nothing in this phase: look, measure, think. (a) The whole set first, once, when more than one photo is being edited: see how all of them look with only AgX before deciding anything about one. assess_photos on all of them (batches of at most 150) gives exposure, clipping and sharpness per photo; review_set in sheets of up to 24 shows them side by side (use as reference the photo that best represents the session; for 200 photos that is about nine sheets). From that, group the photos by scene and light (daylight, shade, indoor, flash, night, backlight), note the outliers (much darker, brighter, warmer or cooler than their group), pick the hero photo of each group, and write in a few lines what the whole set should feel like. (b) Then each photo, judged as a whole picture, not by sections or people: preview_photo to see it with only AgX; measure_regions with NO regions (the whole frame) and scopes [\"all\"] for the histogram, RGB histogram, waveform, RGB parade, vectorscope, false colour and luma; get_adjustments to see the parametric curve and every value as they stand (after the reset the curve is flat: that is the clean starting point). (c) Think, then write the intention for this photo in two to four lines before going on: what it is about, where the eye must go, what is wrong with its light (clipped, flat, muddy, a cast), what competes with the subject, and how it should feel next to the rest of its group. (d) Agree the goal with the user before editing, once for the set (not photo by photo). Tell them in a few lines what the diagnosis found (the groups, the light, the problems, the outliers) and what is possible with these photos and what is not (a flat overcast photo can gain contrast but not golden-hour light; a clipped sky cannot get its detail back; heavy noise limits how far the shadows can open). If the user already said what they want (a look, a feeling, a reference, \"cinematic\", \"bright and airy\"), weigh it against the diagnosis now: say how you will reach it, where it will fall short and why, and adjust the intention to it. If they did not, ask what they want to achieve and offer two or three concrete directions drawn from what you found, then wait for the answer. Only a photo that cannot follow the agreed goal goes back to the user, with the reason. Phases 3 to 6 serve this agreed intention.",
+                &["assess_photos", "review_set", "preview_photo", "measure_regions", "get_adjustments", "analyze_photo"],
             ),
             phase(
-                "Phase 3: masks to separate the subject from the rest",
-                "Use only radial and linear masks (add_mask) to build a custom vignette and to darken or de-emphasise the background and anything that competes with the subject; the subject stays brightest and cleanest. Place them by the photo's own composition (centre the radial on the subject, feather it wide, invert as needed) instead of a standard vignette. If something must be selected to improve the edit (the subject, the sky, a dress, skin), you may use an AI mask (ai-subject, ai-sky, select_dress, select_skin) as well, but radial and linear are the default. Name each mask, check it with mask_overlay when it is not obvious, and keep local changes subtle: the eye should go to the subject, the viewer should not see a mask. Set the separation by measurement: auto_grade with a step for the face and a step for the background mask (apply_to that mask, target vs the face step, for example -0.6 to -1.2 stops unless the user's reference says otherwise) puts the background exactly that far below the subject; dry_run first if unsure.",
-                &["add_mask", "mask_overlay", "update_mask", "auto_grade", "measure_regions", "preview_photo"],
+                "Phase 3: first edit, tone only: parametric curve and basic exposure",
+                "Carry out the tonal part of the intention with nothing but the parametric luma curve and basic exposure. Allowed: set_adjustments {curveMode: \"parametric\", parametricCurve: {luma: {darks, shadows, lights, highlights, whiteLevel, blackLevel}}} (split1/split2/split3 move the region boundaries) and the global exposure, contrast, whites and blacks. Not in this phase: highlights and shadows (they fight the curve), any colour (the red/green/blue curves, temperature, tint, saturation, HSL, grading), masks and detail. Measure the whole frame again with measure_regions (no regions, scopes [\"all\"]) and compare it with the diagnosis: the histogram should sit where the intention wants it, with no clipping the intention did not ask for. To land a level exactly, auto_grade can move exposure to a target. One or two corrections at most, then preview_photo to look.",
+                &["set_adjustments", "measure_regions", "auto_grade", "preview_photo"],
             ),
             phase(
-                "Phase 4: colour with colour grading and the colour mixer",
-                "Colour is decided photo by photo with colorGrading (shadows, midtones, highlights) and hsl (the colour mixer: hue, saturation, luminance per colour family), through set_adjustments. Keep skin natural, tame the colour that dominates the frame without being the subject (green foliage, a coloured wall, blue cast from the light), and give shadows and highlights a deliberate, restrained tint. Check the result with measure_regions (the vectorscope shows how far the skin sits from the skin line, the RGB parade shows a cast, warm_minus_cool and green_minus_magenta say which way) and preview_photo side_by_side; auto_grade can pull a region's warmth, tint or saturation to a target.",
-                &["set_adjustments", "measure_regions", "auto_grade", "analyze_photo", "preview_photo"],
+                "Phase 4: a few masks, used creatively",
+                "Only the masks the intention asks for; often two or three are enough and a photo may need none. Any kind is allowed: radial and linear (add_mask) for a vignette shaped to the composition, to darken or calm the background or to lead the eye with light; AI masks (ai-subject, ai-sky, select_dress, select_skin) when something must be selected exactly. Be creative with where the light goes, but keep it invisible: the eye should go to the subject and the viewer should not see a mask. Name each mask and check it with mask_overlay when it is not obvious. To set the separation by measurement, auto_grade with a step for the subject and a step for the background mask (apply_to that mask, a target in stops vs the subject step, for example -0.6 to -1.2) puts the background exactly that far below it; dry_run first if unsure. Colour inside the masks waits for phase 5.",
+                &["add_mask", "update_mask", "mask_overlay", "auto_grade", "measure_regions", "preview_photo"],
             ),
             phase(
-                "Phase 5: creative pass, photo by photo, as one session",
-                "Look at each photo again and fix the small things: highlights that burn, shadows that are dead or too open, warmth that drifts from the others, the brightest spot that pulls the eye away from the subject. Then judge the whole set together (preview several, or review_set against the best photo as the reference) and bring the outliers to the same look: same blacks, same whites, same warmth. Finish with a short report to the user of what each phase did and which photos needed special care.",
-                &["set_adjustments", "preview_photo", "review_set"],
+                "Phase 5: colour, with every colour tool",
+                "Now every colour tool is allowed: temperature and tint, the red/green/blue channels of the curve, hsl (the colour mixer: hue, saturation, luminance per colour family), colorGrading (shadows, midtones, highlights), vibrance and saturation, and colour inside the masks from phase 4. Follow the intention: tame the colour that dominates the frame without being the subject (green foliage, a coloured wall, a blue cast from the light), give shadows and highlights a deliberate, restrained tint, and keep the photo in line with its group. Check the whole frame with measure_regions (no regions, scopes [\"all\"]): the RGB parade shows a cast, the vectorscope where the colours sit. When there are people, also measure the face (face: true) for skin only: the vectorscope angle against the skin line says whether the skin drifts to green or magenta. auto_grade can pull warm_minus_cool, green_minus_magenta or saturation_pct of a region to a target. preview_photo side_by_side to look.",
+                &["set_adjustments", "update_mask", "measure_regions", "auto_grade", "analyze_photo", "preview_photo"],
+            ),
+            phase(
+                "Phase 6: detail, creative pass and unity of the set",
+                "Finish each photo with detail and effects: presence (clarity, texture, structure, dehaze), sharpening, luma and colour noise reduction, the creative effects, vignette and grain (describe_adjustments gives the exact names and ranges). Check sharpening and noise at about 100% with preview_photo region on the subject. Then look at the whole set again, as at the start of phase 2: review_set in sheets of up to 24 with the hero photo of each group as the reference, and bring the outliers to the same look (same blacks, same whites, same warmth, same grain and vignette across a group). Finish with a short report to the user: the intention of the set, what each phase did, and which photos needed special care.",
+                &["set_adjustments", "describe_adjustments", "preview_photo", "review_set", "measure_regions"],
             ),
         ],
     }
@@ -255,7 +261,7 @@ mod tests {
         assert_eq!(l["default"], "xmode");
         assert_eq!(l["styles"][0]["name"], "xmode");
         assert_eq!(l["styles"][0]["builtin"], true);
-        assert_eq!(l["styles"][0]["phases"].as_array().unwrap().len(), 5);
+        assert_eq!(l["styles"][0]["phases"].as_array().unwrap().len(), 6);
         let (s, explicit) = resolve(&p, "edita mis fotos");
         assert!(s.name == "xmode" && !explicit);
     }
@@ -265,6 +271,21 @@ mod tests {
         let text = xmode().phases.iter().map(|p| p.how.clone()).collect::<Vec<_>>().join(" ");
         for must in ["toneMapper", "agx", "parametric", "radial", "linear", "colorGrading", "hsl", "reset_adjustments"] {
             assert!(text.contains(must), "xmode lacks {must}");
+        }
+    }
+
+    #[test]
+    fn xmode_diagnoses_the_whole_frame_and_the_whole_set_before_editing() {
+        let x = xmode();
+        let diagnosis = &x.phases[1].how;
+        for must in ["NO regions", "scopes [\"all\"]", "get_adjustments", "assess_photos", "review_set", "intention", "Change nothing", "already said what they want", "ask what they want", "what is possible", "wait for the answer"] {
+            assert!(diagnosis.contains(must), "diagnosis lacks {must}");
+        }
+        // Tone first, without colour; colour waits for its own phase; detail and the set come last.
+        assert!(x.phases[2].how.contains("Not in this phase") && x.phases[2].how.contains("exposure"));
+        assert!(x.phases[4].how.contains("every colour tool") && x.phases[4].how.contains("face: true"));
+        for must in ["sharpening", "noise", "vignette", "grain", "review_set"] {
+            assert!(x.phases[5].how.contains(must), "detail phase lacks {must}");
         }
     }
 
@@ -298,7 +319,7 @@ mod tests {
         assert_eq!(get(&p, "xmode").unwrap()["phases"].as_array().unwrap().len(), 1);
         assert_eq!(list(&p)["styles"][0]["builtin"], false);
         delete(&p, "xmode").unwrap();
-        assert_eq!(get(&p, "xmode").unwrap()["phases"].as_array().unwrap().len(), 5);
+        assert_eq!(get(&p, "xmode").unwrap()["phases"].as_array().unwrap().len(), 6);
     }
 
     #[test]

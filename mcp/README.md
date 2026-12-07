@@ -133,11 +133,20 @@ Un estilo es una receta en fases que el agente sigue **foto por foto, mirando ca
 valores en todas. `xmode` viene incluido y es el predeterminado: al decir "edita mis fotos" (o "estilo xmode"),
 `plan_task` devuelve estas fases.
 
-1. **Inicio limpio:** resetea la foto y usa siempre **AgX**.
-2. **Curvas paramétricas** para la luz del sujeto principal (rostro, personas o producto).
-3. **Máscaras radiales y lineales** para una viñeta a medida y un fondo más oscuro; IA solo si hay que seleccionar algo.
-4. **Color** con color grading y mezclador de color.
-5. **Pasada creativa:** brillos, sombras, calidez, para que toda la sesión se vea como una.
+1. **Inicio limpio:** resetea la foto y usa siempre **AgX**. Nada más.
+2. **Diagnóstico, sin tocar nada:** si son varias fotos, primero mira **todo el set** (`assess_photos` y hojas de
+   `review_set`), lo agrupa por escena y luz y elige la foto modelo de cada grupo. Después, foto por foto, mide la
+   **foto completa** con todos los scopes (`measure_regions` sin regiones) y lee la curva con `get_adjustments`.
+   Termina escribiendo la **intención** de la foto y **acordando el objetivo contigo**, una vez para todo el set: te
+   dice qué encontró y qué es posible con esas fotos. Si ya dijiste qué buscas ("usa xmode y que se vean luminosas"),
+   lo evalúa contra el diagnóstico y te dice cómo lo logrará y dónde se queda corto; si no, te pregunta qué quieres
+   lograr con dos o tres opciones basadas en lo que vio, y espera tu respuesta.
+3. **Tono:** solo curva paramétrica de luma y exposición básica (exposición, contraste, blancos y negros).
+4. **Máscaras:** pocas y creativas, de cualquier tipo, solo las que pida la intención.
+5. **Color:** todas las herramientas de color (curvas RGB, mezclador, color grading, temperatura). El rostro se
+   mide solo para la piel.
+6. **Detalle y set:** presencia, nitidez, reducción de ruido, efectos, viñeta y grano; al final vuelve a mirar todo
+   el set con `review_set` y empareja las fotos que se salen.
 
 No se usa si pides otro look (una foto de referencia o "cinematográfico").
 

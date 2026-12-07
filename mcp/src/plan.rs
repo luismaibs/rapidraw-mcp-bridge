@@ -133,7 +133,7 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
                 "id": format!("style-{}", i + 1),
                 "title": format!("{} ({}, step {} of {count})", p.title, s.name, i + 1),
                 "tools": p.tools,
-                "how": format!("For each photo, in order, judging it by eye: {}", p.how),
+                "how": format!("Photo by photo, judging each one by eye (a part this phase gives to the whole set is done once, for all {shots} shots): {}", p.how),
                 "estimate": if i == 0 { format!("{} for the whole style", minutes(secs)) } else { String::new() },
                 "check": "preview the photo after this phase; correct once or twice at most and move on",
             }));
@@ -141,6 +141,10 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
         if edited > 0 {
             warnings.push(format!("{edited} photos already carry edits; the first phase of {} starts from zero and replaces them (reset_adjustments also clears masks and crop). Say so to the user before starting.", s.name));
         }
+        warnings.push(format!(
+            "Agree the goal before the first edit of {}: once the diagnosis is done, weigh what the user asked for (their words: \"{goal}\") against what the photos make possible, tell them how you will reach it and where it falls short; if those words say nothing about the look beyond the style, ask what they want to achieve with two or three directions drawn from the diagnosis, and wait for the answer.",
+            s.name
+        ));
         gaps.push(format!("Style {}{} is a recipe the agent follows photo by photo, not a preset of fixed values: each photo gets its own settings. Do not copy one photo's adjustments onto the others.", s.name, if explicit { "" } else { " (the default style)" }));
     }
     if it.reference && style.is_none() {
@@ -338,11 +342,23 @@ mod tests {
     fn edit_my_photos_follows_the_default_style_phase_by_phase() {
         let x = crate::styles::xmode();
         let plan = build("edita mis fotos", &inventory(), Some((&x, false)));
-        assert_eq!(ids(&plan), ["look", "style-1", "style-2", "style-3", "style-4", "style-5", "check"]);
+        assert_eq!(ids(&plan), ["look", "style-1", "style-2", "style-3", "style-4", "style-5", "style-6", "check"]);
         assert_eq!(plan["style"]["name"], "xmode");
         assert_eq!(plan["style"]["from"], "default style");
         let first = plan["steps"][1]["how"].as_str().unwrap();
         assert!(first.contains("agx") && first.contains("reset_adjustments"), "{first}");
+        let diagnosis = plan["steps"][2]["how"].as_str().unwrap();
+        assert!(diagnosis.contains("201 shots") && diagnosis.contains("review_set"), "{diagnosis}");
+        assert!(diagnosis.contains("ask what they want"), "{diagnosis}");
+    }
+
+    #[test]
+    fn the_users_own_words_about_the_look_reach_the_plan() {
+        let x = crate::styles::xmode();
+        let goal = "usa xmode y quiero que se vean luminosas y suaves";
+        let plan = build(goal, &inventory(), Some((&x, true)));
+        let agree = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).find(|w| w.starts_with("Agree the goal"));
+        assert!(agree.is_some_and(|w| w.contains("luminosas y suaves")), "{}", plan["warnings"]);
     }
 
     #[test]
