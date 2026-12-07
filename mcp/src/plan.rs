@@ -128,12 +128,13 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
         let secs = shots * 45;
         total_s += secs;
         let count = s.phases.len();
+        let set_size = if shots > 1 { format!(", for all {shots} shots") } else { String::new() };
         for (i, p) in s.phases.iter().enumerate() {
             steps.push(json!({
                 "id": format!("style-{}", i + 1),
                 "title": format!("{} ({}, step {} of {count})", p.title, s.name, i + 1),
                 "tools": p.tools,
-                "how": format!("Photo by photo, judging each one by eye (a part this phase gives to the whole set is done once, for all {shots} shots): {}", p.how),
+                "how": format!("Photo by photo, judging each one by eye (a part this phase gives to the whole set is done once{}): {}", set_size, p.how),
                 "estimate": if i == 0 { format!("{} for the whole style", minutes(secs)) } else { String::new() },
                 "check": "preview the photo after this phase; correct once or twice at most and move on",
             }));
@@ -350,6 +351,15 @@ mod tests {
         let diagnosis = plan["steps"][2]["how"].as_str().unwrap();
         assert!(diagnosis.contains("201 shots") && diagnosis.contains("review_set"), "{diagnosis}");
         assert!(diagnosis.contains("ask what they want"), "{diagnosis}");
+    }
+
+    #[test]
+    fn a_single_photo_plan_does_not_count_a_set() {
+        let x = crate::styles::xmode();
+        let one = json!({"folder": "x", "images": 1, "distinct_shots": 1});
+        let plan = build("edita esta foto", &one, Some((&x, false)));
+        let diagnosis = plan["steps"][2]["how"].as_str().unwrap();
+        assert!(!diagnosis.contains("1 shots") && diagnosis.contains("done once)"), "{diagnosis}");
     }
 
     #[test]
