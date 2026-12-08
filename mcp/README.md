@@ -127,6 +127,60 @@ Si algo falla: `rapidraw-mcp.exe --doctor` dice qué está mal y cómo arreglarl
   plano; se consultan con `job_status`.
 - Cada sesión deja un reporte en `%APPDATA%\RapidRAW-MCP\reports\` con lo que salió bien, mal o con avisos.
 
+## Pruebas
+
+Todo está en Rust, dentro de este crate. Las pruebas comparten un cliente MCP por stdio (`tests/common/mod.rs`) que
+arranca `rapidraw-mcp.exe`, hace el `initialize` y llama herramientas.
+
+Sin editor (corren con un `cargo test` normal):
+
+```powershell
+cd mcp
+$env:CARGO_BUILD_JOBS = 6
+cargo test -j 6 -- --test-threads=6
+```
+
+Además de las pruebas unitarias del servidor, `tests/server.rs` arranca el servidor con una clave aleatoria y un
+perfil temporal (no puede llegar a ningún editor ni toca tu `bridge.log`): comprueba el handshake, que la lista de
+herramientas sea exactamente la esperada y que un editor ausente se informe como error de herramienta (con su
+código `[editor_…]`) en vez de colgarse.
+
+Con el editor abierto (`tests/live.rs`, marcadas `#[ignore]`, se piden a mano). Trabajan sobre PNG sintéticos y
+copias en una carpeta desechable `_smoke-…`, `_stress-…` o `_repro-…` dentro de la primera carpeta permitida, que se
+borra al final; después devuelven el editor a la carpeta, los filtros y la foto que tenía abiertos. Corren de una en
+una aunque se pidan juntas. Usan `target/debug/rapidraw-mcp.exe` y la config de `%APPDATA%\RapidRAW-MCP`.
+
+```powershell
+cargo test --test live -- --ignored --nocapture          # todas
+cargo test --test live smoke -- --ignored --nocapture    # una sola
+```
+
+| Prueba | Qué comprueba |
+|---|---|
+| `smoke` | Herramientas de punta a punta: carpetas, guardia de rutas (fuera de las carpetas, `..`, no imágenes, export que escapa), estrellas, marcas, colores, etiquetas, filtros, selección, rangos, preview con análisis, revisión obsoleta, validación, antes/después, deshacer/rehacer, recorte y giro, auto, presets, máscaras medidas con números, overlay, exportación verificada en disco con el original intacto y papelera. |
+| `stress` | Varios servidores a la vez contra un editor (uno por llamada): ninguna respuesta cruzada y estrellas finales coherentes. `RAPIDRAW_MCP_STRESS_FOLDER` usa otra carpeta en vez de PNG sintéticos (sus estrellas quedan en 0). |
+| `repro_reopen` | Al volver a una foto, las máscaras del editor coinciden con el sidecar en disco. |
+| `repro_verify` | `saved` significa que el sidecar tiene la edición; un valor fuera de rango se recorta y se informa; un sidecar bloqueado se informa; pegar y resetear se confirman; las máscaras coinciden al reabrir. |
+| `repro_transaction` | Un `select_dress` o `add_mask` que no encuentra vestido conserva la máscara que iba a reemplazar. |
+| `repro_skin` | `select_skin` en una foto sin personas termina sin éxito y limpio. |
+| `repro_busy` | Un `status` contesta enseguida aunque haya una exportación larga en curso. |
+| `repro_abandon` | Si el agente que pidió una exportación desaparece, el editor no queda ocupado para el siguiente. |
+| `repro_queue` | Dos exportaciones pedidas a la vez corren una después de la otra (según `bridge.log`). |
+| `repro_jobs` | Una tarea larga devuelve un id que se sigue, se cancela y sobrevive al agente. Abre el editor con `RAPIDRAW_MCP_DETACH_S=2`; si no, se informa como no probada. |
+| `repro_reload` | **Recarga la ventana del editor (F5)** a mitad de una exportación: quien llamó se entera en vez de esperar. |
+| `repro_minimized` | **Minimiza la ventana del editor** y la restaura: las llamadas no se frenan ni se cuelgan. |
+
+`repro_busy`, `repro_abandon`, `repro_queue`, `repro_jobs` y `repro_reload` copian hasta tres RAW de
+`<primera carpeta permitida>\raw-copias` (o de `RAPIDRAW_MCP_RAW_SOURCE`); si no hay, se saltan. Al final cada `repro_*`
+imprime un resumen y las líneas de aviso que `bridge.log` ganó durante la prueba.
+
+Llamadas sueltas a mano, con el editor abierto (`cargo build` antes; `SAVE_IMAGE=ruta.jpg` guarda la imagen). En
+PowerShell, `--%` pasa las comillas del JSON tal cual:
+
+```powershell
+cargo run --example call --% -- get_photo "{\"path\": \"foto.CR2\"}"
+```
+
 ## xmode: el estilo predeterminado
 
 Un estilo es una receta en fases que el agente sigue **foto por foto, mirando cada una**; no pega los mismos

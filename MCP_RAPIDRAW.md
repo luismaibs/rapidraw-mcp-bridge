@@ -219,7 +219,7 @@ Si una prueba falla, separar tiempos de decodificación, GPU, disco, espera, com
 
 ## 16. Estado de implementación (2 de noviembre de 2026)
 
-Implementado y probado en vivo contra una compilación de depuración de RapidRAW con el puente (`mcp/smoke.py --live`, carpeta de copias de prueba):
+Implementado y probado en vivo contra una compilación de depuración de RapidRAW con el puente (prueba de humo en vivo, hoy `cargo test --test live smoke -- --ignored` en `mcp/`, sobre una carpeta de copias de prueba):
 
 - **Servidor MCP** (`mcp/`, Rust, rmcp, stdio): 27 herramientas. Tubería con nombre de Windows autenticada con `RAPIDRAW_MCP_SECRET` (≥32 caracteres); la comparten el servidor y RapidRAW.
 - **Puente** (`src-tauri/src/mcp_bridge.rs`, `src/hooks/useMcpBridge.ts`): valida rutas relativas a `RAPIDRAW_MCP_ROOT`, ejecuta las acciones reales del editor y comprueba en disco el resultado de papelera y exportación.
@@ -233,7 +233,7 @@ Cómo ejecutarlo en esta estación:
 1. Compilar con `RUSTUP_TOOLCHAIN=stable` (el `rust-toolchain.toml` fija 1.98 y Windows bloqueó sus scripts de compilación) y con poca memoria libre (`CARGO_BUILD_JOBS=2`, cerrar el RapidRAW normal): `npx tauri build --debug --no-bundle`.
 2. Lanzar el `rapidraw.exe` resultante con `RAPIDRAW_MCP_ROOT` (carpeta de trabajo) y `RAPIDRAW_MCP_SECRET` definidos.
 3. Registrar `mcp/target/debug/rapidraw-mcp.exe` como servidor MCP stdio en el cliente, con las mismas dos variables.
-4. `python mcp/smoke.py --live` repite la prueba integrada; `python mcp/client.py <herramienta> '<json>'` permite llamadas sueltas (`SAVE_IMAGE=ruta.jpg` guarda la imagen devuelta).
+4. En `mcp/`, `cargo test --test live smoke -- --ignored --nocapture` repite la prueba integrada; `cargo run --example call -- <herramienta> '<json>'` permite llamadas sueltas (`SAVE_IMAGE=ruta.jpg` guarda la imagen devuelta). Ver la sección «Pruebas» de `mcp/README.md`.
 
 Pendiente o sin verificar: calidad de segmentación de IA con fotos reales (solo se probó con imágenes sintéticas), exportación por lotes grandes y cancelación, pruebas de capacidad de la sección 15, marca `edited` de la lista que no se refresca tras editar, fotos RAW, y ediciones manuales concurrentes con el agente.
 
