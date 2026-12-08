@@ -208,7 +208,11 @@ struct View {
 #[schemars(transform = flatten_schema)]
 struct SetAdjustments {
     path: String,
-    /// Partial adjustments; objects merge, arrays and scalars replace.
+    /// Partial adjustments; objects merge, arrays and scalars replace. A parametric curve is
+    /// parametricCurve {luma|red|green|blue: {darks, shadows, lights, highlights (-100..100), whiteLevel
+    /// (-100..0), blackLevel (0..100), split1/split2/split3 (10..90, 10 apart)}}: it switches the photo to
+    /// parametric mode and the points are rebuilt from it, as the curve panel does. curves given alone on a
+    /// photo in parametric mode switch it back to point mode. The reply lists any such change under notes.
     patch: Value,
     /// Revision from get_adjustments; the call fails if the photo changed since.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,7 +248,10 @@ struct AddMask {
     /// ai-dress (the wedding dress only: AI silhouette cleaned of skin, hair and other people).
     /// mode: additive (default), subtractive, intersect.
     /// Coordinates are fractions (0-1) of the oriented, uncropped image.
-    /// linear params: startX, startY, endX, endY, range. radial params: centerX, centerY,
+    /// linear params: startX, startY, endX, endY: the line where the mask is half on; it is full on the
+    /// left of the start-to-end direction (start at the left edge, end at the right: everything above the
+    /// line) and fades out across it. range: half the width of the fade as a fraction of the short edge
+    /// (default 0.1; for a soft sky gradient 0.2-0.35; above 1 it is read as pixels). radial params: centerX, centerY,
     /// radiusX, radiusY (fractions of width), rotation (degrees), feather 0-1.
     /// brush params: lines [{tool: brush|eraser, size (fraction of long edge), feather 0-1,
     /// points [{x, y}]}]. ai-subject params: box {x1, y1, x2, y2}. ai-text params: prompt.
@@ -643,6 +650,10 @@ struct PlanTask {
     /// Folder to plan for (relative to the first allowed folder). Default: the work folder itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     folder: Option<String>,
+    /// The photos the request is about, when it is not the whole folder ("these first 4", the selection):
+    /// the counts, warnings and time estimates then cover only them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -1184,10 +1195,14 @@ impl Editor {
             Err(m) => failure(m),
         }
     }
-    #[tool(description = "Make a plan before working on a request that has several steps. Give the goal in your own words (and the folder); the server reads the folder and returns an ordered plan made of these tools, with the real numbers (photos, RAW+JPEG pairs, edits already there), time estimates, warnings and the limits of the tools. Call it first, tell the user the plan, then follow it.")]
+    #[tool(description = "Make a plan before working on a request that has several steps. Give the goal in your own words and the folder, or paths when the request is about some photos (\"these first 4\", the selection); the server reads them and returns an ordered plan made of these tools, with the real numbers (photos, RAW+JPEG pairs, edits already there), time estimates, warnings and the limits of the tools. Call it first, tell the user the plan, then follow it.")]
     async fn plan_task(&self, Parameters(p): Parameters<PlanTask>) -> CallToolResult {
         let folder = p.folder.clone().unwrap_or_else(|| ".".to_string());
-        match self.exchange("inventory", json!({"folder": folder})).await {
+        let mut args = json!({"folder": folder});
+        if let Some(paths) = p.paths.as_ref().filter(|p| !p.is_empty()) {
+            args["paths"] = json!(paths);
+        }
+        match self.exchange("inventory", args).await {
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
             Ok(inventory) => {
                 self.planned.store(true, Ordering::Relaxed);

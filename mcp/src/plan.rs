@@ -78,6 +78,7 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
     let shots = n(inventory, "distinct_shots").max(1);
     let pairs = n(inventory, "raw_plus_jpeg_pairs");
     let edited = n(inventory, "already_edited");
+    let scoped = inventory["scope"] == "paths";
     let mut steps: Vec<Value> = Vec::new();
     let mut total_s = 0u64;
     let mut warnings: Vec<String> = Vec::new();
@@ -88,10 +89,15 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
         "title": "Open the folder and make sure nothing is hidden",
         "tools": ["open_folder", "status", "set_filter"],
         "how": format!(
-            "open_folder, then compare photos_visible with photos_total. If some are hidden, an old filter is active: set_filter with clear true. The folder holds {images} image files = {shots} distinct shots{}.",
+            "{} {images} image files = {shots} distinct shots{}.",
+            if scoped {
+                "The plan covers only the photos given: work on exactly those, from the open folder (no need to clear the filters the user set). They are"
+            } else {
+                "open_folder, then compare photos_visible with photos_total. If some are hidden, an old filter is active: set_filter with clear true. The folder holds"
+            },
             if pairs > 0 { format!(", {pairs} of them as RAW+JPEG pairs: judge a pair once and give both files the same rating and edit") } else { String::new() }
         ),
-        "check": "photos_visible equals photos_total",
+        "check": if scoped { "every photo given opens" } else { "photos_visible equals photos_total" },
     }));
 
     if it.cull || it.rate {
@@ -241,6 +247,7 @@ pub fn build(goal: &str, inventory: &Value, style: Option<(&Style, bool)>) -> Va
         "style": style.map(|(s, explicit)| json!({"name": s.name, "from": if explicit { "named in the goal" } else { "default style" }})),
         "folder": inventory["folder"],
         "inventory": {
+            "scope": if scoped { "the photos given" } else { "the whole folder" },
             "images": images,
             "distinct_shots": shots,
             "raw_plus_jpeg_pairs": pairs,
@@ -351,6 +358,21 @@ mod tests {
         let diagnosis = plan["steps"][2]["how"].as_str().unwrap();
         assert!(diagnosis.contains("201 shots") && diagnosis.contains("review_set"), "{diagnosis}");
         assert!(diagnosis.contains("ask what they want"), "{diagnosis}");
+    }
+
+    #[test]
+    fn a_plan_for_the_photos_given_counts_only_them() {
+        let x = crate::styles::xmode();
+        let four = json!({"folder": "elchico", "images": 4, "other": 4, "raw": 0, "distinct_shots": 4,
+                          "raw_plus_jpeg_pairs": 0, "already_edited": 4, "scope": "paths"});
+        let plan = build("edita estas primeras 4 fotos con xmode", &four, Some((&x, true)));
+        let look = plan["steps"][0]["how"].as_str().unwrap();
+        assert!(look.contains("only the photos given") && look.contains("4 image files"), "{look}");
+        assert!(!look.contains("set_filter"), "{look}");
+        assert_eq!(plan["inventory"]["scope"], "the photos given");
+        let diagnosis = plan["steps"][2]["how"].as_str().unwrap();
+        assert!(diagnosis.contains("for all 4 shots"), "{diagnosis}");
+        assert!(plan["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("long run")));
     }
 
     #[test]

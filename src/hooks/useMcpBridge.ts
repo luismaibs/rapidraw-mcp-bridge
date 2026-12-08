@@ -18,6 +18,7 @@ import {
   normalizeLoadedAdjustments,
 } from '../utils/adjustments';
 import { createSubMask } from '../utils/maskUtils';
+import { syncCurvePatch } from '../utils/parametricCurve';
 import { FACE_PARTS, Mask, SubMask } from '../components/panel/right/Masks';
 import { computeSortedLibrary } from './useSortedLibrary';
 import { debouncedSave, debouncedSetHistory, getOriginalAdjustments, useEditorActions, withRotation } from './useEditorActions';
@@ -1185,6 +1186,9 @@ export function useMcpBridge(handlers: McpHandlers) {
         px('startY', 'height');
         px('endX', 'width');
         px('endY', 'height');
+        // range is half the width of the fade: a fraction of the short edge (as the editor's own default, 0.1);
+        // a value above 1 is taken as pixels, as older callers sent it.
+        if (typeof p.range === 'number' && p.range <= 1) p.range = p.range * Math.min(dim.width, dim.height);
       } else if (type === Mask.Radial) {
         px('centerX', 'width');
         px('centerY', 'height');
@@ -1506,6 +1510,9 @@ export function useMcpBridge(handlers: McpHandlers) {
       patch.colorGrading = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.colorGrading));
       patch.curves = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.curves));
       patch.pointCurves = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.pointCurves));
+      // A parametric curve left behind would come back the next time the panel rebuilds the points.
+      patch.parametricCurve = JSON.parse(JSON.stringify(INITIAL_ADJUSTMENTS.parametricCurve));
+      patch.curveMode = 'point';
       return patch;
     };
 
@@ -2071,14 +2078,18 @@ export function useMcpBridge(handlers: McpHandlers) {
               clamped[key] = { asked: value, used };
             }
           }
+          // parametricCurve renders through curves: rebuild them as the curve panel does.
+          const curves = syncCurvePatch(current, patch);
+          Object.assign(clamped, curves.clamped);
           const before = revisionOf(current);
-          const merged = deepMerge(current, patch);
+          const merged = deepMerge(current, curves.patch);
           tools.setAdjustments(() => merged);
           await settle();
-          const saved = await persist(s.path, patch);
+          const saved = await persist(s.path, curves.patch);
           return {
             applied: true,
             ...(Object.keys(clamped).length ? { clamped } : {}),
+            ...(curves.notes.length ? { notes: curves.notes } : {}),
             ...saved,
             revision: revisionOf(editor().adjustments),
             previous_revision: before,
@@ -2182,10 +2193,11 @@ export function useMcpBridge(handlers: McpHandlers) {
           const specs: Args[] = args.sub_masks;
           if (!Array.isArray(specs) || specs.length === 0) fail('sub_masks must list at least one component');
           const dim = imageSpace();
-          const adjPatch = args.adjustments ?? {};
-          for (const key of Object.keys(adjPatch)) {
+          for (const key of Object.keys(args.adjustments ?? {})) {
             if (!(key in INITIAL_MASK_ADJUSTMENTS)) fail(`Unknown mask adjustment: ${key}`);
           }
+          const maskCurves = syncCurvePatch(INITIAL_MASK_ADJUSTMENTS, args.adjustments ?? {});
+          const adjPatch = maskCurves.patch;
           const allowed = new Set<string>([Mask.Linear, Mask.Radial, Mask.Brush, Mask.All, Mask.AiSubject, Mask.AiForeground, Mask.AiSky, Mask.AiText, Mask.AiFace, 'ai-dress']);
           const generators: Array<() => Promise<void>> = [];
           const containerId = uuidv4();
@@ -2231,7 +2243,9 @@ export function useMcpBridge(handlers: McpHandlers) {
                 tools.ai.handleGenerateAiMask(sm.id, { x: box.x1 * dim.width, y: box.y1 * dim.height }, { x: box.x2 * dim.width, y: box.y2 * dim.height }),
               );
             } else {
-              sm.parameters = toPixelParams(spec.type, { ...sm.parameters, ...params }, dim);
+              // Without a range the component would keep a fixed 50 px fade, a hard line on a big photo.
+              const given = spec.type === Mask.Linear && params.range === undefined ? { ...params, range: 0.1 } : params;
+              sm.parameters = toPixelParams(spec.type, { ...sm.parameters, ...given }, dim);
             }
             if (typeof spec.invert === 'boolean') sm.invert = spec.invert;
             if (typeof spec.opacity === 'number') sm.opacity = spec.opacity;
@@ -2313,6 +2327,8 @@ export function useMcpBridge(handlers: McpHandlers) {
             sub_mask_ids: subMasks.map((sm) => sm.id),
             masks_total: (editor().adjustments.masks || []).length,
             ...(replaced.size ? { replaced: [...replaced] } : {}),
+            ...(Object.keys(maskCurves.clamped).length ? { clamped: maskCurves.clamped } : {}),
+            ...(maskCurves.notes.length ? { notes: maskCurves.notes } : {}),
             ...saved,
             revision: revisionOf(editor().adjustments),
             ...(dressReports.length ? { dress: dressReports.length === 1 ? dressReports[0] : dressReports, ...(check ? { check } : {}) } : {}),
@@ -2333,6 +2349,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           }
           const updates: Args[] = args.sub_masks ?? [];
           for (const u of updates) if (!existing.subMasks.some((sm: SubMask) => sm.id === u.id)) fail(`Unknown sub-mask id: ${u.id}`);
+          const maskCurves = args.adjustments ? syncCurvePatch(existing.adjustments, args.adjustments) : undefined;
           setMasks((masks) =>
             masks.map((m) => {
               if (m.id !== args.mask_id) return m;
@@ -2342,7 +2359,7 @@ export function useMcpBridge(handlers: McpHandlers) {
                 ...(typeof args.invert === 'boolean' ? { invert: args.invert } : {}),
                 ...(typeof args.opacity === 'number' ? { opacity: args.opacity } : {}),
                 ...(typeof args.visible === 'boolean' ? { visible: args.visible } : {}),
-                adjustments: args.adjustments ? deepMerge(m.adjustments, args.adjustments) : m.adjustments,
+                adjustments: maskCurves ? deepMerge(m.adjustments, maskCurves.patch) : m.adjustments,
                 subMasks: m.subMasks.map((sm) => {
                   const u = updates.find((x) => x.id === sm.id);
                   if (!u) return sm;
@@ -2364,7 +2381,13 @@ export function useMcpBridge(handlers: McpHandlers) {
           );
           await settle();
           const saved = await persist(s.path);
-          return { ...saved, mask: describeMask(findMask(args.mask_id)), revision: revisionOf(editor().adjustments) };
+          return {
+            ...saved,
+            ...(maskCurves && Object.keys(maskCurves.clamped).length ? { clamped: maskCurves.clamped } : {}),
+            ...(maskCurves?.notes.length ? { notes: maskCurves.notes } : {}),
+            mask: describeMask(findMask(args.mask_id)),
+            revision: revisionOf(editor().adjustments),
+          };
         }
 
         case 'delete_mask': {
@@ -2471,7 +2494,13 @@ export function useMcpBridge(handlers: McpHandlers) {
           let saved: Record<string, unknown> | undefined;
           if (wantsChange) {
             await handle('open_photo', { path: image.path, root, roots: args.roots });
-            const merged = deepMerge(args.reset === true ? lookResetPatch() : {}, isPlainObject(args.patch) ? args.patch : {});
+            const reset = args.reset === true ? lookResetPatch() : {};
+            // A parametric curve in the patch decides the mode itself (the reset only clears the old curves).
+            if (isPlainObject(args.patch) && args.patch.parametricCurve !== undefined && args.patch.curveMode === undefined) {
+              delete reset.curveMode;
+              delete reset.curves;
+            }
+            const merged = deepMerge(reset, isPlainObject(args.patch) ? args.patch : {});
             if (Object.keys(merged).length === 0) fail('nothing to apply');
             saved = (await handle('set_adjustments', { path: image.path, root, roots: args.roots, patch: merged })) as Record<string, unknown>;
             after = await readAt(image.path, editor().adjustments, MATCH_SIDE);

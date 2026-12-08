@@ -177,12 +177,28 @@ fn snapshot(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsStri
 #[cfg(windows)]
 fn inventory(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std::io::Result<Value> {
     use std::collections::{BTreeMap, HashMap};
-    let dir = guard::folder(roots, args.get("folder").and_then(Value::as_str).unwrap_or("."))?;
+    // With `paths` only those photos are counted (the ones the request is about), not the whole folder.
+    let listed: Option<Vec<std::path::PathBuf>> = match args.get("paths").and_then(Value::as_array) {
+        Some(list) if !list.is_empty() => Some(
+            list.iter()
+                .map(|v| v.as_str().ok_or_else(|| std::io::Error::other("paths must be strings")))
+                .map(|p| p.and_then(|p| guard::file(roots, p)))
+                .collect::<std::io::Result<Vec<_>>>()?,
+        ),
+        _ => None,
+    };
+    let dir = match &listed {
+        Some(files) => files[0].parent().map(|p| p.to_path_buf()).ok_or_else(|| std::io::Error::other("photo without a folder"))?,
+        None => guard::folder(roots, args.get("folder").and_then(Value::as_str).unwrap_or("."))?,
+    };
+    let files: Vec<std::path::PathBuf> = match &listed {
+        Some(files) => files.clone(),
+        None => std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).collect(),
+    };
     let mut by_extension: BTreeMap<String, u64> = BTreeMap::new();
     let mut shots: HashMap<String, (bool, bool)> = HashMap::new(); // stem -> (has a RAW, has another format)
     let (mut raw, mut other, mut sidecars, mut bytes) = (0u64, 0u64, 0u64, 0u64);
-    for entry in std::fs::read_dir(&dir)?.flatten() {
-        let path = entry.path();
+    for path in files {
         if !path.is_file() {
             continue;
         }
@@ -194,9 +210,16 @@ fn inventory(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std::io
         if !crate::formats::is_supported_image_file(&path) {
             continue;
         }
+        if listed.is_some() {
+            let mut sidecar = path.clone().into_os_string();
+            sidecar.push(".rrdata");
+            if std::path::Path::new(&sidecar).is_file() {
+                sidecars += 1;
+            }
+        }
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         *by_extension.entry(ext).or_default() += 1;
-        bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
         let slot = shots.entry(stem).or_default();
         if crate::formats::is_raw_file(&path) {
@@ -218,6 +241,7 @@ fn inventory(roots: &[std::path::PathBuf], args: &Map<String, Value>) -> std::io
         "raw_plus_jpeg_pairs": pairs,
         "already_edited": sidecars,
         "size_mb": bytes / (1024 * 1024),
+        "scope": if listed.is_some() { "paths" } else { "folder" },
     }))
 }
 
