@@ -58,6 +58,7 @@ mod lens_correction;
 mod lut_processing;
 mod mask_generation;
 mod mcp_bridge;
+mod mcp_calc;
 mod memory_budget;
 mod multi_exposure;
 mod negative_conversion;
@@ -2574,6 +2575,7 @@ pub fn run() {
             mcp_bridge::mcp_ready,
             mcp_bridge::mcp_log,
             mcp_bridge::mcp_progress,
+            mcp_calc::mcp_calc,
             generate_preset_preview,
             generate_uncropped_preview,
             get_log_file_path,

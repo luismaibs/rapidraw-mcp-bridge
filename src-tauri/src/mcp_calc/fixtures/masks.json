@@ -1,0 +1,155 @@
+{
+ "dim": {
+  "width": 6000,
+  "height": 4000,
+  "long": 6000
+ },
+ "cases": [
+  {
+   "type": "linear",
+   "params": {
+    "startX": 0.1,
+    "startY": 0.2,
+    "endX": 0.9,
+    "endY": 0.8,
+    "range": 0.1,
+    "feather": 0.4,
+    "name": "x"
+   },
+   "out": {
+    "startX": 600,
+    "startY": 800,
+    "endX": 5400,
+    "endY": 3200,
+    "range": 400,
+    "feather": 0.4,
+    "name": "x"
+   }
+  },
+  {
+   "type": "linear",
+   "params": {
+    "startX": 0.5,
+    "range": 250
+   },
+   "out": {
+    "startX": 3000,
+    "range": 250
+   }
+  },
+  {
+   "type": "radial",
+   "params": {
+    "centerX": 0.5,
+    "centerY": 0.4,
+    "radiusX": 0.2,
+    "radiusY": 0.3,
+    "rotation": 15,
+    "feather": 0.5
+   },
+   "out": {
+    "centerX": 3000,
+    "centerY": 1600,
+    "radiusX": 1200,
+    "radiusY": 1800,
+    "rotation": 15,
+    "feather": 0.5
+   }
+  },
+  {
+   "type": "radial",
+   "params": {
+    "centerX": "0.5"
+   },
+   "out": {
+    "centerX": "0.5"
+   }
+  },
+  {
+   "type": "brush",
+   "params": {
+    "startX": 0.5
+   },
+   "out": {
+    "startX": 0.5
+   }
+  }
+ ],
+ "lines": [
+  {
+   "points": [
+    {
+     "x": 0.1,
+     "y": 0.2
+    },
+    {
+     "x": 0.3,
+     "y": 0.4
+    }
+   ]
+  },
+  {
+   "tool": "eraser",
+   "size": 0.05,
+   "feather": 0.2,
+   "flow": 0.7,
+   "points": [
+    {
+     "x": 1,
+     "y": 1
+    }
+   ]
+  },
+  {
+   "tool": "brush",
+   "size": 0.0001,
+   "points": [
+    {
+     "x": 0,
+     "y": 0
+    }
+   ]
+  }
+ ],
+ "lines_out": [
+  {
+   "tool": "brush",
+   "brushSize": 180,
+   "feather": 0.5,
+   "points": [
+    {
+     "x": 600,
+     "y": 800
+    },
+    {
+     "x": 1800,
+     "y": 1600
+    }
+   ]
+  },
+  {
+   "tool": "eraser",
+   "brushSize": 300,
+   "feather": 0.2,
+   "flow": 0.7,
+   "points": [
+    {
+     "x": 6000,
+     "y": 4000
+    }
+   ]
+  },
+  {
+   "tool": "brush",
+   "brushSize": 1,
+   "feather": 0.5,
+   "points": [
+    {
+     "x": 0,
+     "y": 0
+    }
+   ]
+  }
+ ],
+ "failure": "Brush strokes need at least one point"
+}
