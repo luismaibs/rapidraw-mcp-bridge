@@ -1,0 +1,724 @@
+{
+ "width": 96,
+ "height": 72,
+ "shots": [
+  {
+   "seed": 1,
+   "warm": 0,
+   "look": {
+    "luma": {
+     "p5": 76,
+     "p25": 116,
+     "p50": 127,
+     "p75": 145,
+     "p95": 229
+    },
+    "saturation": 45.717141397685324,
+    "shadows": [
+     8.499407582938389,
+     10.64691943127962
+    ],
+    "mids": [
+     -22.196774193548386,
+     0.35909090909090907
+    ],
+    "highlights": [
+     -11.850352112676056,
+     -3.868544600938967
+    ]
+   },
+   "palette": {
+    "whites": {
+     "level": 231,
+     "rgb": [
+      228,
+      231,
+      242
+     ],
+     "cast": [
+      -14.6,
+      -4.4
+     ]
+    },
+    "blacks": {
+     "level": 19,
+     "rgb": [
+      23,
+      17,
+      16
+     ],
+     "cast": [
+      6.5,
+      -2.2
+     ]
+    },
+    "bands": {
+     "reds": {
+      "share": 3.2,
+      "sat": 80,
+      "lum": 68,
+      "hue": 359
+     },
+     "oranges": {
+      "share": 4.5,
+      "sat": 53.2,
+      "lum": 111,
+      "hue": 24
+     },
+     "yellows": {
+      "share": 0.9,
+      "sat": 82.5,
+      "lum": 199,
+      "hue": 56
+     },
+     "greens": {
+      "share": 42.7,
+      "sat": 64.3,
+      "lum": 117,
+      "hue": 110
+     },
+     "blues": {
+      "share": 46.4,
+      "sat": 45.6,
+      "lum": 129,
+      "hue": 222
+     },
+     "purples": {
+      "share": 1.2,
+      "sat": 68.1,
+      "lum": 83,
+      "hue": 276
+     },
+     "magentas": {
+      "share": 1.1,
+      "sat": 76.4,
+      "lum": 92,
+      "hue": 319
+     }
+    },
+    "colored": 78.5
+   },
+   "look_numbers": {
+    "luminance": {
+     "p5": 76,
+     "p25": 116,
+     "p50": 127,
+     "p75": 145,
+     "p95": 229
+    },
+    "contrast_spread": 29,
+    "saturation_pct": 45.7,
+    "cast": {
+     "shadows": [
+      8.5,
+      10.6
+     ],
+     "midtones": [
+      -22.2,
+      0.4
+     ],
+     "highlights": [
+      -11.9,
+      -3.9
+     ]
+    }
+   },
+   "look_words": [
+    "brightness: medium (median 127/255)",
+    "contrast: soft and flat (middle half spans 29 levels)",
+    "blacks: lifted, matte or faded (darkest 5% at 76)",
+    "highlights: natural (lightest 5% at 229)",
+    "saturation: vivid (45.7%)",
+    "overall colour: strongly cool (blue)",
+    "shadows against the midtones: strongly warm and green",
+    "highlights against the midtones: warm and magenta"
+   ],
+   "palette_numbers": {
+    "whites": {
+     "level": 231,
+     "rgb": [
+      228,
+      231,
+      242
+     ],
+     "cast": [
+      -14.6,
+      -4.4
+     ],
+     "reads_as": "clearly cool/blue, slightly magenta"
+    },
+    "blacks": {
+     "level": 19,
+     "rgb": [
+      23,
+      17,
+      16
+     ],
+     "cast": [
+      6.5,
+      -2.2
+     ],
+     "reads_as": "slightly warm, slightly magenta"
+    },
+    "coloured_pct_of_frame": 78.5,
+    "colours": {
+     "reds": {
+      "share_pct": 3.2,
+      "saturation_pct": 80,
+      "luminance": 68,
+      "hue_deg": 359
+     },
+     "oranges": {
+      "share_pct": 4.5,
+      "saturation_pct": 53.2,
+      "luminance": 111,
+      "hue_deg": 24
+     },
+     "greens": {
+      "share_pct": 42.7,
+      "saturation_pct": 64.3,
+      "luminance": 117,
+      "hue_deg": 110
+     },
+     "blues": {
+      "share_pct": 46.4,
+      "saturation_pct": 45.6,
+      "luminance": 129,
+      "hue_deg": 222
+     },
+     "purples": {
+      "share_pct": 1.2,
+      "saturation_pct": 68.1,
+      "luminance": 83,
+      "hue_deg": 276
+     },
+     "magentas": {
+      "share_pct": 1.1,
+      "saturation_pct": 76.4,
+      "luminance": 92,
+      "hue_deg": 319
+     }
+    }
+   },
+   "palette_words": [
+    "whites: level 231/255 (soft, not clipped), clearly cool/blue, slightly magenta (cast -14.6 / -4.4)",
+    "blacks: level 19/255 (natural), slightly warm, slightly magenta (cast 6.5 / -2.2)",
+    "blues: 46.4% of the colour, saturation 45.6% (moderate), luminance 129, hue 222 degrees",
+    "greens: 42.7% of the colour, saturation 64.3% (vivid), luminance 117, hue 110 degrees",
+    "oranges: 4.5% of the colour, saturation 53.2% (moderate), luminance 111, hue 24 degrees",
+    "reds: 3.2% of the colour, saturation 80% (vivid), luminance 68, hue 359 degrees"
+   ]
+  },
+  {
+   "seed": 2,
+   "warm": 18,
+   "look": {
+    "luma": {
+     "p5": 79,
+     "p25": 119,
+     "p50": 129,
+     "p75": 147,
+     "p95": 232
+    },
+    "saturation": 46.98239077449485,
+    "shadows": [
+     30.298129812981298,
+     10.534378437843785
+    ],
+    "mids": [
+     -10.392210144927537,
+     -0.1875
+    ],
+    "highlights": [
+     17.601295641931685,
+     -3.6713780918727914
+    ]
+   },
+   "palette": {
+    "whites": {
+     "level": 233,
+     "rgb": [
+      245,
+      230,
+      224
+     ],
+     "cast": [
+      21,
+      -4
+     ]
+    },
+    "blacks": null,
+    "bands": {
+     "reds": {
+      "share": 3,
+      "sat": 90.4,
+      "lum": 73,
+      "hue": 3
+     },
+     "oranges": {
+      "share": 5.4,
+      "sat": 81.2,
+      "lum": 98,
+      "hue": 26
+     },
+     "yellows": {
+      "share": 10.2,
+      "sat": 72.3,
+      "lum": 127,
+      "hue": 82
+     },
+     "greens": {
+      "share": 33.3,
+      "sat": 79.1,
+      "lum": 120,
+      "hue": 93
+     },
+     "blues": {
+      "share": 45.9,
+      "sat": 29.8,
+      "lum": 132,
+      "hue": 231
+     },
+     "purples": {
+      "share": 1.1,
+      "sat": 68.4,
+      "lum": 94,
+      "hue": 289
+     },
+     "magentas": {
+      "share": 1.1,
+      "sat": 78.1,
+      "lum": 94,
+      "hue": 329
+     }
+    },
+    "colored": 78.6
+   },
+   "look_numbers": {
+    "luminance": {
+     "p5": 79,
+     "p25": 119,
+     "p50": 129,
+     "p75": 147,
+     "p95": 232
+    },
+    "contrast_spread": 28,
+    "saturation_pct": 47,
+    "cast": {
+     "shadows": [
+      30.3,
+      10.5
+     ],
+     "midtones": [
+      -10.4,
+      -0.2
+     ],
+     "highlights": [
+      17.6,
+      -3.7
+     ]
+    }
+   },
+   "look_words": [
+    "brightness: medium (median 129/255)",
+    "contrast: soft and flat (middle half spans 28 levels)",
+    "blacks: lifted, matte or faded (darkest 5% at 79)",
+    "highlights: natural (lightest 5% at 232)",
+    "saturation: vivid (47%)",
+    "overall colour: cool (blue)",
+    "shadows against the midtones: strongly warm and green",
+    "highlights against the midtones: strongly warm and magenta"
+   ],
+   "palette_numbers": {
+    "whites": {
+     "level": 233,
+     "rgb": [
+      245,
+      230,
+      224
+     ],
+     "cast": [
+      21,
+      -4
+     ],
+     "reads_as": "clearly warm, slightly magenta"
+    },
+    "blacks": null,
+    "coloured_pct_of_frame": 78.6,
+    "colours": {
+     "reds": {
+      "share_pct": 3,
+      "saturation_pct": 90.4,
+      "luminance": 73,
+      "hue_deg": 3
+     },
+     "oranges": {
+      "share_pct": 5.4,
+      "saturation_pct": 81.2,
+      "luminance": 98,
+      "hue_deg": 26
+     },
+     "yellows": {
+      "share_pct": 10.2,
+      "saturation_pct": 72.3,
+      "luminance": 127,
+      "hue_deg": 82
+     },
+     "greens": {
+      "share_pct": 33.3,
+      "saturation_pct": 79.1,
+      "luminance": 120,
+      "hue_deg": 93
+     },
+     "blues": {
+      "share_pct": 45.9,
+      "saturation_pct": 29.8,
+      "luminance": 132,
+      "hue_deg": 231
+     },
+     "purples": {
+      "share_pct": 1.1,
+      "saturation_pct": 68.4,
+      "luminance": 94,
+      "hue_deg": 289
+     },
+     "magentas": {
+      "share_pct": 1.1,
+      "saturation_pct": 78.1,
+      "luminance": 94,
+      "hue_deg": 329
+     }
+    }
+   },
+   "palette_words": [
+    "whites: level 233/255 (soft, not clipped), clearly warm, slightly magenta (cast 21 / -4)",
+    "blacks: no dark neutral area to read",
+    "blues: 45.9% of the colour, saturation 29.8% (moderate), luminance 132, hue 231 degrees",
+    "greens: 33.3% of the colour, saturation 79.1% (vivid), luminance 120, hue 93 degrees",
+    "yellows: 10.2% of the colour, saturation 72.3% (vivid), luminance 127, hue 82 degrees",
+    "oranges: 5.4% of the colour, saturation 81.2% (vivid), luminance 98, hue 26 degrees",
+    "reds: 3% of the colour, saturation 90.4% (vivid), luminance 73, hue 3 degrees"
+   ]
+  },
+  {
+   "seed": 3,
+   "warm": -14,
+   "look": {
+    "luma": {
+     "p5": 75,
+     "p25": 114,
+     "p50": 125,
+     "p75": 143,
+     "p95": 227
+    },
+    "saturation": 52.40097242780345,
+    "shadows": [
+     -11.965882352941177,
+     11.130588235294118
+    ],
+    "mids": [
+     -32.9021101992966,
+     -0.04425556858147714
+    ],
+    "highlights": [
+     -31.776463630987582,
+     -3.3891188645771733
+    ]
+   },
+   "palette": {
+    "whites": {
+     "level": 229,
+     "rgb": [
+      215,
+      231,
+      254
+     ],
+     "cast": [
+      -39.4,
+      -3
+     ]
+    },
+    "blacks": null,
+    "bands": {
+     "reds": {
+      "share": 2.5,
+      "sat": 82.6,
+      "lum": 70,
+      "hue": 352
+     },
+     "oranges": {
+      "share": 2.5,
+      "sat": 48.5,
+      "lum": 154,
+      "hue": 23
+     },
+     "yellows": {
+      "share": 0.7,
+      "sat": 74,
+      "lum": 199,
+      "hue": 61
+     },
+     "greens": {
+      "share": 35.3,
+      "sat": 63.6,
+      "lum": 115,
+      "hue": 129
+     },
+     "blues": {
+      "share": 57.2,
+      "sat": 44.3,
+      "lum": 153,
+      "hue": 218
+     },
+     "purples": {
+      "share": 0.9,
+      "sat": 73.4,
+      "lum": 88,
+      "hue": 268
+     },
+     "magentas": {
+      "share": 0.9,
+      "sat": 74.4,
+      "lum": 90,
+      "hue": 309
+     }
+    },
+    "colored": 95
+   },
+   "look_numbers": {
+    "luminance": {
+     "p5": 75,
+     "p25": 114,
+     "p50": 125,
+     "p75": 143,
+     "p95": 227
+    },
+    "contrast_spread": 29,
+    "saturation_pct": 52.4,
+    "cast": {
+     "shadows": [
+      -12,
+      11.1
+     ],
+     "midtones": [
+      -32.9,
+      0
+     ],
+     "highlights": [
+      -31.8,
+      -3.4
+     ]
+    }
+   },
+   "look_words": [
+    "brightness: medium (median 125/255)",
+    "contrast: soft and flat (middle half spans 29 levels)",
+    "blacks: lifted, matte or faded (darkest 5% at 75)",
+    "highlights: natural (lightest 5% at 227)",
+    "saturation: vivid (52.4%)",
+    "overall colour: strongly cool (blue)",
+    "shadows against the midtones: strongly warm and green",
+    "highlights against the midtones: magenta"
+   ],
+   "palette_numbers": {
+    "whites": {
+     "level": 229,
+     "rgb": [
+      215,
+      231,
+      254
+     ],
+     "cast": [
+      -39.4,
+      -3
+     ],
+     "reads_as": "clearly cool/blue, slightly magenta"
+    },
+    "blacks": null,
+    "coloured_pct_of_frame": 95,
+    "colours": {
+     "reds": {
+      "share_pct": 2.5,
+      "saturation_pct": 82.6,
+      "luminance": 70,
+      "hue_deg": 352
+     },
+     "oranges": {
+      "share_pct": 2.5,
+      "saturation_pct": 48.5,
+      "luminance": 154,
+      "hue_deg": 23
+     },
+     "greens": {
+      "share_pct": 35.3,
+      "saturation_pct": 63.6,
+      "luminance": 115,
+      "hue_deg": 129
+     },
+     "blues": {
+      "share_pct": 57.2,
+      "saturation_pct": 44.3,
+      "luminance": 153,
+      "hue_deg": 218
+     }
+    }
+   },
+   "palette_words": [
+    "whites: level 229/255 (soft, not clipped), clearly cool/blue, slightly magenta (cast -39.4 / -3)",
+    "blacks: no dark neutral area to read",
+    "blues: 57.2% of the colour, saturation 44.3% (moderate), luminance 153, hue 218 degrees",
+    "greens: 35.3% of the colour, saturation 63.6% (vivid), luminance 115, hue 129 degrees"
+   ]
+  }
+ ],
+ "advice": [
+  {
+   "photo": 0,
+   "reference": 1,
+   "tips": [
+    "whites: this photo 231 and clearly cool/blue, slightly magenta; the reference 233 and clearly warm, slightly magenta; make the whites warmer by about 36 (warm grading in that zone, or temperature if it is the whole light)",
+    "oranges (4.5% of the colour): richer in the reference (81.2% against 53.2%): saturation about +37",
+    "greens (42.7% of the colour): hue 110 -> 93 degrees: about -28 on the hue slider (check the direction in the preview)",
+    "blues (46.4% of the colour): more muted in the reference (29.8% against 45.6%): saturation about -24; hue 222 -> 231 degrees: about 15 on the hue slider (check the direction in the preview)"
+   ]
+  },
+  {
+   "photo": 1,
+   "reference": 2,
+   "tips": [
+    "whites: this photo 233 and clearly warm, slightly magenta; the reference 229 and clearly cool/blue, slightly magenta; make the whites cooler/bluer by about 60",
+    "oranges (5.4% of the colour): more muted in the reference (48.5% against 81.2%): saturation about -28; lighter in the reference: luminance about 22",
+    "yellows: 10.2% of this photo's colour but almost none of the reference's (0.7%): it will stand out; reduce its saturation hard (about -40 to -70) and darken it a little",
+    "greens (33.3% of the colour): hue 93 -> 129 degrees: about 60 on the hue slider (check the direction in the preview)",
+    "blues (45.9% of the colour): richer in the reference (44.3% against 29.8%): saturation about +34; hue 231 -> 218 degrees: about -22 on the hue slider (check the direction in the preview); lighter in the reference: luminance about 8"
+   ]
+  },
+  {
+   "photo": 2,
+   "reference": 0,
+   "tips": [
+    "whites: this photo 229 and clearly cool/blue, slightly magenta; the reference 231 and clearly cool/blue, slightly magenta; make the whites warmer by about 25 (warm grading in that zone, or temperature if it is the whole light)",
+    "greens (35.3% of the colour): hue 129 -> 110 degrees: about -32 on the hue slider (check the direction in the preview)",
+    "blues (57.2% of the colour): darker in the reference: luminance about -10"
+   ]
+  },
+  {
+   "photo": 0,
+   "reference": 0,
+   "tips": [
+    "whites: this photo 231 and clearly cool/blue, slightly magenta; the reference 231 and clearly cool/blue, slightly magenta",
+    "blacks: this photo 19 and slightly warm, slightly magenta; the reference 19 and slightly warm, slightly magenta"
+   ]
+  }
+ ],
+ "targets": [
+  {
+   "mix": {
+    "tone": 0.8,
+    "color": 0.8,
+    "grading": 0.4,
+    "saturation": 0.8
+   },
+   "coherence": 0.5,
+   "targets": [
+    {
+     "p5": 76.39999999999999,
+     "p25": 116.35,
+     "p50": 127.2,
+     "p75": 145.2,
+     "p95": 229.35,
+     "saturation": 46.24112035571265,
+     "mids": [
+      -20.96135638654267,
+      0.2569349488436534
+     ],
+     "dShadows": [
+      33.729559868607,
+      10.616203276486527
+     ],
+     "dHighlights": [
+      16.904493421681934,
+      -3.760528839754061
+     ]
+    },
+    {
+     "p5": 76,
+     "p25": 115.85,
+     "p50": 126.8,
+     "p75": 144.8,
+     "p95": 228.85,
+     "saturation": 46.78297852104352,
+     "mids": [
+      -23.212346391979573,
+      0.2712593919855057
+     ],
+     "dShadows": [
+      27.803326235140972,
+      10.75209288629607
+     ],
+     "dHighlights": [
+      8.844135656116874,
+      -3.7188244009909326
+     ]
+    }
+   ]
+  },
+  {
+   "mix": {
+    "tone": 1,
+    "color": 0,
+    "grading": 1,
+    "saturation": 0.3
+   },
+   "coherence": 0.5,
+   "targets": [
+    {
+     "p5": 76,
+     "p25": 116,
+     "p50": 127,
+     "p75": 145,
+     "p95": 229,
+     "saturation": 47.551067750781,
+     "mids": [
+      -16.019685158519803,
+      -0.1516888921453693
+     ],
+     "dShadows": [
+      30.696181776486775,
+      10.287828522188711
+     ],
+     "dHighlights": [
+      14.5817348603625,
+      -4.227635510029876
+     ]
+    },
+    {
+     "p5": 76,
+     "p25": 116,
+     "p50": 127,
+     "p75": 145,
+     "p95": 229,
+     "saturation": 49.447571329439015,
+     "mids": [
+      -27.274635185704334,
+      -0.08006667643610785
+     ],
+     "dShadows": [
+      30.696181776486775,
+      10.287828522188711
+     ],
+     "dHighlights": [
+      11.758193007369053,
+      -4.227635510029876
+     ]
+    }
+   ]
+  }
+ ],
+ "spread": {
+  "brightness": 1.6,
+  "warmth": 9.2,
+  "green": 0.2,
+  "saturation": 2.9
+ }
+}

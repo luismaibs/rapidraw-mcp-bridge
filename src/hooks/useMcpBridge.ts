@@ -24,8 +24,26 @@ import { computeSortedLibrary } from './useSortedLibrary';
 import { debouncedSave, debouncedSetHistory, getOriginalAdjustments, useEditorActions, withRotation } from './useEditorActions';
 import { calculateCenteredCrop } from '../utils/cropUtils';
 import { aiFailures, getTransformAdjustments, useAiMasking } from './useAiMasking';
-import { Grade, Knob, Look, Mix, Targets, coherent, describeLook, lookNumbers, lookOf, spreadOf, targetFor } from './mcpLook';
-import { adviceFor, describePalette, paletteNumbers, paletteOf } from './mcpPalette';
+import {
+  Brief,
+  Knob,
+  Look,
+  Mix,
+  Reading,
+  ScopeTile,
+  Targets,
+  assessPixels,
+  calc,
+  cleanDressOf,
+  coverageOf,
+  knob,
+  looksIncomplete as incompletePixels,
+  maskReportOf,
+  measurePixels,
+  pixelsOf,
+  readPixels,
+  scopesOf,
+} from './mcpCalc';
 
 export interface McpHandlers {
   handleImageSelect: (path: string, openInEditor?: boolean) => Promise<void> | void;
@@ -200,65 +218,6 @@ const canvasFrom = (width: number, height: number) => {
   return { canvas, ctx: ctx! };
 };
 
-type Stats = {
-  mean_rgb: number[];
-  luminance: { mean: number; p5: number; p50: number; p95: number };
-  clipped_shadows_pct: number;
-  clipped_highlights_pct: number;
-  saturation_pct: number;
-  warm_minus_cool: number;
-  note: string;
-};
-
-// Numeric description of what an image looks like, for agents that cannot see pictures.
-// `weights` (0..1 per pixel) restricts the statistics to a mask; omitted means the whole frame.
-const statsOf = (canvas: HTMLCanvasElement, weights?: Float32Array | null, invert = false): Stats | null => {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const hist = new Float64Array(256);
-  let total = 0;
-  let r = 0, g = 0, b = 0, sat = 0;
-  for (let i = 0, px = 0; i < data.length; i += 4, px++) {
-    const w = weights ? (invert ? 1 - weights[px] : weights[px]) : 1;
-    if (w <= 0.01) continue;
-    const R = data[i], G = data[i + 1], B = data[i + 2];
-    const y = Math.round(0.2126 * R + 0.7152 * G + 0.0722 * B);
-    hist[y] += w;
-    total += w;
-    r += R * w; g += G * w; b += B * w;
-    const mx = Math.max(R, G, B);
-    sat += (mx === 0 ? 0 : (mx - Math.min(R, G, B)) / mx) * w;
-  }
-  if (total === 0) return null;
-  const quantile = (q: number) => {
-    let acc = 0;
-    for (let k = 0; k < 256; k++) {
-      acc += hist[k];
-      if (acc >= q * total) return k;
-    }
-    return 255;
-  };
-  let lum = 0, dark = 0, bright = 0;
-  for (let k = 0; k < 256; k++) {
-    lum += k * hist[k];
-    if (k <= 3) dark += hist[k];
-    if (k >= 252) bright += hist[k];
-  }
-  const mean = [r / total, g / total, b / total].map((v) => Math.round(v * 10) / 10);
-  const warm = Math.round((mean[0] - mean[2]) * 10) / 10;
-  const cast = Math.abs(warm) < 6 ? 'neutral' : warm > 0 ? 'warm (red above blue)' : 'cool (blue above red)';
-  return {
-    mean_rgb: mean,
-    luminance: { mean: Math.round(lum / total), p5: quantile(0.05), p50: quantile(0.5), p95: quantile(0.95) },
-    clipped_shadows_pct: Math.round((dark / total) * 1000) / 10,
-    clipped_highlights_pct: Math.round((bright / total) * 1000) / 10,
-    saturation_pct: Math.round((sat / total) * 1000) / 10,
-    warm_minus_cool: warm,
-    note: `color balance ${cast}`,
-  };
-};
-
 const smallCanvas = (source: CanvasImageSource & { width: number; height: number }, sx = 0, sy = 0, sw = source.width, sh = source.height, side = 480) => {
   const k = Math.min(1, side / Math.max(sw, sh));
   const { canvas, ctx } = canvasFrom(sw * k, sh * k);
@@ -268,57 +227,18 @@ const smallCanvas = (source: CanvasImageSource & { width: number; height: number
 
 // A render that did not finish leaves a pure white block along the right or bottom edge while the rest of the
 // frame is normal. Seen once on a DNG right after a long job; a repeat of the same call renders it whole.
-const looksIncomplete = (bitmap: ImageBitmap) => {
-  const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, 64);
-  const w = small.width;
-  const h = small.height;
-  const data = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, w, h).data;
-  const white = (x: number, y: number) => {
-    const i = (y * w + x) * 4;
-    return data[i] >= 253 && data[i + 1] >= 253 && data[i + 2] >= 253;
-  };
-  const kx = Math.max(2, Math.floor(w * 0.2));
-  const ky = Math.max(2, Math.floor(h * 0.2));
-  const share = (x0: number, x1: number, y0: number, y1: number) => {
-    let n = 0;
-    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (white(x, y)) n++;
-    return n / Math.max(1, (x1 - x0) * (y1 - y0));
-  };
-  // The strip is blank and the rest of the frame is not: a plain white photo is not a failed render.
-  if (share(w - kx, w, 0, h) === 1 && share(0, w - kx, 0, h) < 0.5) return true;
-  return share(0, w, h - ky, h) === 1 && share(0, w, 0, h - ky) < 0.5;
+const looksIncomplete = (bitmap: ImageBitmap) => incompletePixels(pixelsOf(smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, 64)));
+
+// The mask overlay drawn at the render's size, as pixels (its alpha is half the mask intensity).
+const overlayPixels = (overlay: ImageBitmap | null, width: number, height: number) => {
+  if (!overlay) return null;
+  const { canvas, ctx } = canvasFrom(width, height);
+  ctx.drawImage(overlay, 0, 0, width, height);
+  return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
 };
 
-// Mask coverage figures from the overlay bitmap (its alpha is half the mask intensity).
-const coverageOf = (overlay: ImageBitmap | null, width: number, height: number) => {
-  const { canvas, ctx } = canvasFrom(width, height);
-  if (overlay) ctx.drawImage(overlay, 0, 0, width, height);
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const weights = new Float32Array(canvas.width * canvas.height);
-  let sum = 0, cx = 0, cy = 0, x0 = 1, y0 = 1, x1 = 0, y1 = 0;
-  for (let px = 0; px < weights.length; px++) {
-    const w = Math.min(1, (data[px * 4 + 3] * 2) / 255);
-    weights[px] = w;
-    sum += w;
-    if (w > 0.5) {
-      const x = (px % canvas.width) / canvas.width, y = Math.floor(px / canvas.width) / canvas.height;
-      cx += x; cy += y;
-      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
-    }
-  }
-  const hard = weights.reduce((n, w) => n + (w > 0.5 ? 1 : 0), 0);
-  const round = (v: number) => Math.round(v * 1000) / 1000;
-  return {
-    weights,
-    size: { width: canvas.width, height: canvas.height },
-    summary: {
-      coverage_pct: Math.round((sum / weights.length) * 1000) / 10,
-      empty: hard === 0,
-      bbox: hard ? { x: round(x0), y: round(y0), width: round(x1 - x0), height: round(y1 - y0) } : null,
-      centroid: hard ? { x: round(cx / hard), y: round(cy / hard) } : null,
-    },
-  };
-};
+// Mask coverage figures, and the per-pixel weights (0..1) that cut the mask out of the render.
+const coverageFrom = (overlay: ImageBitmap | null, width: number, height: number) => coverageOf(overlayPixels(overlay, width, height), width, height);
 
 // ---------------------------------------------------------------------------------------------
 // Dress selection. The AI silhouette often takes more than the dress (the bride's face, hair and
@@ -332,219 +252,7 @@ const DRESS_WORK_SIDE = 800;
 
 type Box = { x1: number; y1: number; x2: number; y2: number };
 
-const LINEAR_RGB = (() => {
-  const table = new Float32Array(256);
-  for (let i = 0; i < 256; i++) {
-    const c = i / 255;
-    table[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-  }
-  return table;
-})();
-
-const labPixel = (r: number, g: number, b: number, out: Float32Array, o: number) => {
-  const R = LINEAR_RGB[r], G = LINEAR_RGB[g], B = LINEAR_RGB[b];
-  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-  const fx = f((0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047);
-  const fy = f(0.2126 * R + 0.7152 * G + 0.0722 * B);
-  const fz = f((0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883);
-  out[o] = 116 * fy - 16;
-  out[o + 1] = 500 * (fx - fy);
-  out[o + 2] = 200 * (fy - fz);
-};
-
-const percentileOf = (values: ArrayLike<number>, p: number) => {
-  const sorted = Float32Array.from(values as ArrayLike<number>).sort();
-  return sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0;
-};
-
-// 3x3 grow or shrink; neighbours outside the frame are ignored so a dress touching the edge keeps its edge.
-const morph3 = (src: Uint8Array, W: number, H: number, grow: boolean) => {
-  const out = new Uint8Array(src.length);
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      let v = grow ? 0 : 1;
-      for (let dy = -1; dy <= 1 && (grow ? !v : v); dy++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= H) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= W) continue;
-          const s = src[yy * W + xx];
-          if (grow && s) { v = 1; break; }
-          if (!grow && !s) { v = 0; break; }
-        }
-      }
-      out[y * W + x] = v;
-    }
-  }
-  return out;
-};
-
-const labelComponents = (bin: Uint8Array, W: number, H: number) => {
-  const labels = new Int32Array(bin.length);
-  const areas: number[] = [0];
-  const boxes: Box[] = [{ x1: 0, y1: 0, x2: 0, y2: 0 }];
-  const stack = new Int32Array(bin.length);
-  let n = 0;
-  for (let start = 0; start < bin.length; start++) {
-    if (!bin[start] || labels[start]) continue;
-    n++;
-    let sp = 0, area = 0, x1 = W, y1 = H, x2 = 0, y2 = 0;
-    stack[sp++] = start;
-    labels[start] = n;
-    while (sp) {
-      const p = stack[--sp];
-      const x = p % W, y = (p / W) | 0;
-      area++;
-      if (x < x1) x1 = x; if (x > x2) x2 = x; if (y < y1) y1 = y; if (y > y2) y2 = y;
-      if (x > 0 && bin[p - 1] && !labels[p - 1]) { labels[p - 1] = n; stack[sp++] = p - 1; }
-      if (x < W - 1 && bin[p + 1] && !labels[p + 1]) { labels[p + 1] = n; stack[sp++] = p + 1; }
-      if (y > 0 && bin[p - W] && !labels[p - W]) { labels[p - W] = n; stack[sp++] = p - W; }
-      if (y < H - 1 && bin[p + W] && !labels[p + W]) { labels[p + W] = n; stack[sp++] = p + W; }
-    }
-    areas.push(area);
-    boxes.push({ x1: x1 / W, y1: y1 / H, x2: (x2 + 1) / W, y2: (y2 + 1) / H });
-  }
-  return { labels, areas, boxes, count: n };
-};
-
-const insideBox = (x: number, y: number, b: Box) => x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2;
-
 type DressCleanOptions = { region?: Box; exclude?: Box[]; chroma_scale?: number; dark_ratio?: number };
-
-// gray: AI silhouette (0-255), rgba: the photo at the same size. Returns a soft 0-255 "keep" map.
-const cleanDress = (gray: Uint8Array, rgba: Uint8ClampedArray, W: number, H: number, opts: DressCleanOptions) => {
-  const N = W * H;
-  const picked = new Uint8Array(N);
-  let total = 0;
-  for (let i = 0; i < N; i++) if (gray[i] > 127) { picked[i] = 1; total++; }
-  if (total === 0) return { keep: new Uint8Array(N), report: { silhouette_px: 0, empty: true } as Record<string, unknown> };
-
-  const lab = new Float32Array(N * 3);
-  const idx: number[] = [];
-  for (let i = 0; i < N; i++) {
-    if (!picked[i]) continue;
-    labPixel(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], lab, i * 3);
-    idx.push(i);
-  }
-
-  const scale = opts.chroma_scale ?? 1;
-  const chroma = (i: number) => Math.hypot(lab[i * 3 + 1], lab[i * 3 + 2]);
-  // The dress colour is read from the calm, lit half of a set of pixels: robust to skin and hair inside it.
-  const colourOf = (pixels: number[]) => {
-    const lightFloor = percentileOf(pixels.map((i) => lab[i * 3]), 0.25);
-    const lit = pixels.filter((i) => lab[i * 3] >= lightFloor);
-    const chromaMid = percentileOf(lit.map(chroma), 0.5);
-    const calm = lit.filter((i) => chroma(i) <= chromaMid);
-    const ref = calm.length ? calm : lit;
-    const a = percentileOf(ref.map((i) => lab[i * 3 + 1]), 0.5);
-    const b = percentileOf(ref.map((i) => lab[i * 3 + 2]), 0.5);
-    const l = percentileOf(ref.map((i) => lab[i * 3]), 0.5);
-    const spread = percentileOf(ref.map((i) => Math.hypot(lab[i * 3 + 1] - a, lab[i * 3 + 2] - b)), 0.9);
-    return { a, b, l, spread };
-  };
-  const exclude = opts.exclude ?? [];
-  let byColor = 0, byDark = 0, bySkin = 0, byBox = 0;
-  const pass = (c: { a: number; b: number; l: number; spread: number }) => {
-    const keep = new Uint8Array(N);
-    // Lighting changes across a dress (warm on one side, cool on the other), so colour is only used to
-    // drop real outliers. Skin is judged by its own hue, not by distance from the dress.
-    const threshold = Math.max(22, 3 * c.spread) * scale;
-    const darkLimit = (opts.dark_ratio ?? 0.4) * c.l;
-    byColor = byDark = bySkin = byBox = 0;
-    for (const i of idx) {
-      const x = (i % W) / W, y = ((i / W) | 0) / H;
-      if ((opts.region && !insideBox(x, y, opts.region)) || exclude.some((b) => insideBox(x, y, b))) { byBox++; continue; }
-      const L = lab[i * 3], a = lab[i * 3 + 1], b = lab[i * 3 + 2];
-      if (L < darkLimit) { byDark++; continue; }
-      const hue = (Math.atan2(b, a) * 180) / Math.PI;
-      if (hue >= 28 && hue <= 80 && Math.hypot(a, b) >= 13 * scale && L <= 78) { bySkin++; continue; }
-      // A blue cast on the dress is what the caller wants to treat, so bluish pixels are never "outliers".
-      if (Math.hypot(a - c.a, b - c.b) > threshold && b > -2) { byColor++; continue; }
-      keep[i] = 1;
-    }
-    return { keep, threshold };
-  };
-  const openAndLabel = (keep: Uint8Array) => {
-    // Cut hair strands and the thin bridges made by hands and arms before looking for pieces.
-    let opened = keep;
-    for (let k = 0; k < 2; k++) opened = morph3(opened, W, H, false);
-    for (let k = 0; k < 2; k++) opened = morph3(opened, W, H, true);
-    return { opened, comps: labelComponents(opened, W, H) };
-  };
-
-  // Pass 1 finds the biggest piece (the dress); pass 2 re-reads the colour from that piece alone.
-  const first = pass(colourOf(idx));
-  const firstPieces = openAndLabel(first.keep);
-  let anchor = 0;
-  for (let c = 1; c <= firstPieces.comps.count; c++) if (!anchor || firstPieces.comps.areas[c] > firstPieces.comps.areas[anchor]) anchor = c;
-  const anchorPixels = anchor ? idx.filter((i) => firstPieces.comps.labels[i] === anchor) : idx;
-  const { keep: keep0, threshold } = pass(colourOf(anchorPixels.length > 200 ? anchorPixels : idx));
-
-  const { comps } = openAndLabel(keep0);
-  const biggest = comps.areas.slice(1).reduce((m, a) => Math.max(m, a), 0);
-  const minArea = Math.max(biggest * 0.02, N * 0.0003);
-  let main = 0;
-  for (let c = 1; c <= comps.count; c++) if (!main || comps.areas[c] > comps.areas[main]) main = c;
-  // Pieces of the same dress are small and sit next to the main piece (the bodice above the bouquet,
-  // lace on the train). A big separate piece is another person's gown, or something else entirely.
-  // "Belongs to the dress" = centred inside the main piece's width and not hanging below it.
-  const touches = (b: Box) => {
-    if (!main) return false;
-    const m = comps.boxes[main];
-    const cx = (b.x1 + b.x2) / 2;
-    return cx >= m.x1 - 0.02 && cx <= m.x2 + 0.02 && b.y2 <= m.y2 + 0.02;
-  };
-  const keepLabel = new Uint8Array(comps.count + 1);
-  let kept = 0, droppedByShade = 0;
-  for (let c = 1; c <= comps.count; c++) {
-    if (comps.areas[c] < minArea) continue;
-    if (c !== main && (comps.areas[c] > comps.areas[main] * 0.4 || !touches(comps.boxes[c]))) { droppedByShade++; continue; }
-    keepLabel[c] = 1;
-    kept++;
-  }
-  const body = new Uint8Array(N);
-  for (let i = 0; i < N; i++) if (keepLabel[comps.labels[i]]) body[i] = 1;
-  const final = morph3(body, W, H, true);
-  for (let i = 0; i < N; i++) if (!keep0[i] && picked[i] && !body[i]) final[i] = 0;
-
-  // Soften the edge by one pixel so the cut is not a hard staircase.
-  const soft = new Uint8Array(N);
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      let sum = 0, cnt = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= H) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= W) continue;
-          sum += final[yy * W + xx]; cnt++;
-        }
-      }
-      soft[y * W + x] = Math.round((sum / cnt) * 255);
-    }
-  }
-  let keptPx = 0;
-  for (let i = 0; i < N; i++) if (final[i] && picked[i]) keptPx++;
-  const pct = (v: number) => Math.round((v / total) * 1000) / 10;
-  return {
-    keep: soft,
-    report: {
-      silhouette_px: total,
-      kept_pct: pct(keptPx),
-      removed_by_color_pct: pct(byColor),
-      removed_by_skin_pct: pct(bySkin),
-      removed_by_dark_pct: pct(byDark),
-      removed_by_box_pct: pct(byBox),
-      pieces_kept: kept,
-      pieces_dropped: comps.count - kept,
-      pieces_dropped_by_shade: droppedByShade,
-      color_threshold: Math.round(threshold * 10) / 10,
-      empty: keptPx === 0,
-    } as Record<string, unknown>,
-  };
-};
 
 const toBox = (v: any): Box | undefined => {
   if (!v || typeof v !== 'object') return undefined;
@@ -577,142 +285,22 @@ const applyKeepToMask = async (maskBitmap: ImageBitmap, keep: Uint8Array, W: num
   return `data:image/png;base64,${await blobToBase64(blob!)}`;
 };
 
-const GRID = 3;
-// Mean luminance per cell of a 3x3 grid: a coarse map of where the light is.
-const lumaGrid = (canvas: HTMLCanvasElement) => {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  const rows: number[][] = [];
-  for (let gy = 0; gy < GRID; gy++) {
-    const row: number[] = [];
-    for (let gx = 0; gx < GRID; gx++) {
-      const w = Math.max(1, Math.floor(canvas.width / GRID)), h = Math.max(1, Math.floor(canvas.height / GRID));
-      const { data } = ctx.getImageData(gx * w, gy * h, w, h);
-      let sum = 0;
-      for (let i = 0; i < data.length; i += 4) sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-      row.push(Math.round(sum / (data.length / 4)));
-    }
-    rows.push(row);
-  }
-  return rows;
-};
-
-// Histogram-level description of a region (measure_regions): luminance histogram, per-channel percentiles,
-// exposure in stops (linear light, 0 = middle grey) and the median colour in Lab with its hue angle.
-// `weights` (0..1 per pixel) restricts it to a mask; omitted means the whole canvas.
-const regionDetail = (canvas: HTMLCanvasElement, weights?: Float32Array | null, invert = false) => {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const BINS = 32;
-  const lumaHist = new Float64Array(BINS);
-  const chan = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
-  const labBins = [new Float64Array(256), new Float64Array(256), new Float64Array(256)]; // L 0..100, a and b -128..127
-  const lab = new Float32Array(3);
-  let total = 0, linear = 0;
-  for (let i = 0, px = 0; i < data.length; i += 4, px++) {
-    const w = weights ? (invert ? 1 - weights[px] : weights[px]) : 1;
-    if (w <= 0.01) continue;
-    const R = data[i], G = data[i + 1], B = data[i + 2];
-    const y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
-    lumaHist[Math.min(BINS - 1, Math.floor((y / 256) * BINS))] += w;
-    chan[0][R] += w; chan[1][G] += w; chan[2][B] += w;
-    linear += (0.2126 * LINEAR_RGB[R] + 0.7152 * LINEAR_RGB[G] + 0.0722 * LINEAR_RGB[B]) * w;
-    labPixel(R, G, B, lab, 0);
-    labBins[0][Math.max(0, Math.min(255, Math.round(lab[0] * 2.55)))] += w;
-    labBins[1][Math.max(0, Math.min(255, Math.round(lab[1]) + 128))] += w;
-    labBins[2][Math.max(0, Math.min(255, Math.round(lab[2]) + 128))] += w;
-    total += w;
-  }
-  if (total === 0) return null;
-  const quant = (hist: Float64Array, q: number) => {
-    let acc = 0;
-    for (let k = 0; k < hist.length; k++) {
-      acc += hist[k];
-      if (acc >= q * total) return k;
-    }
-    return hist.length - 1;
-  };
-  const r1 = (v: number) => Math.round(v * 10) / 10;
-  const L = quant(labBins[0], 0.5) / 2.55;
-  const a = quant(labBins[1], 0.5) - 128;
-  const b = quant(labBins[2], 0.5) - 128;
-  const hue = (Math.atan2(b, a) * 180) / Math.PI;
-  const channel = (hist: Float64Array) => ({ p5: quant(hist, 0.05), p50: quant(hist, 0.5), p95: quant(hist, 0.95) });
-  return {
-    luma_hist_pct: Array.from(lumaHist, (v) => r1((v / total) * 100)),
-    luma_hist_note: `${BINS} equal bins from black to white, percent of the region`,
-    channels: { r: channel(chan[0]), g: channel(chan[1]), b: channel(chan[2]) },
-    exposure_stops: r1(Math.log2(Math.max(1e-6, linear / total) / 0.18)),
-    median_lab: { L: r1(L), a, b },
-    chroma: r1(Math.hypot(a, b)),
-    hue_deg: r1(hue < 0 ? hue + 360 : hue),
-  };
-};
-
 // Colour-grading scopes (measure_regions with scopes): the same panels a grading suite offers, drawn from the
 // render, restricted to a region when weights are given. Returns one image plus the figures behind two of them.
 const SCOPE_NAMES = ['histogram', 'rgb_histogram', 'waveform', 'parade', 'vectorscope', 'false_color', 'luma'] as const;
-const FALSE_COLOR_BANDS: Array<{ name: string; from: number; to: number; rgb: [number, number, number] }> = [
-  { name: 'black clip (0-2 IRE)', from: 0, to: 2, rgb: [120, 40, 200] },
-  { name: 'near black (2-10)', from: 2, to: 10, rgb: [40, 90, 220] },
-  { name: 'shadows (10-38)', from: 10, to: 38, rgb: [0, 0, 0] },
-  { name: 'middle grey (38-46)', from: 38, to: 46, rgb: [60, 190, 80] },
-  { name: 'mids (46-52)', from: 46, to: 52, rgb: [0, 0, 0] },
-  { name: 'light skin (52-62)', from: 52, to: 62, rgb: [240, 140, 170] },
-  { name: 'highlights (62-90)', from: 62, to: 90, rgb: [0, 0, 0] },
-  { name: 'near white (90-97)', from: 90, to: 97, rgb: [240, 220, 40] },
-  { name: 'white clip (97-100)', from: 97, to: 101, rgb: [235, 40, 40] },
-];
 const SKIN_LINE_DEG = 123; // the skin-tone line of a vectorscope, counter-clockwise from the +Cb axis
 
-const drawScopes = (canvas: HTMLCanvasElement, weights: Float32Array | null | undefined, invert: boolean, which: string[]) => {
-  const src = canvas.getContext('2d');
-  if (!src) return null;
+// The traces and the figures are computed in Rust (mcp_calc scopes); this lays the tiles out and draws the labels,
+// the grid lines and the histogram bars.
+const drawScopes = async (canvas: HTMLCanvasElement, weights: Float32Array | null | undefined, invert: boolean, which: string[]) => {
   const W = canvas.width, H = canvas.height;
-  const { data } = src.getImageData(0, 0, W, H);
   const TW = 360, TH = 240, LABEL = 20, PW = TW / 3;
-  const lumaHist = new Float64Array(256);
-  const chan = [new Float64Array(256), new Float64Array(256), new Float64Array(256)];
-  const wave = new Float32Array(TW * TH);
-  const parade = [new Float32Array(PW * TH), new Float32Array(PW * TH), new Float32Array(PW * TH)];
   const VS = TH;
-  const vecN = new Float32Array(VS * VS), vecR = new Float32Array(VS * VS), vecG = new Float32Array(VS * VS), vecB = new Float32Array(VS * VS);
   const vecScale = (VS / 2 - 6) / 0.4;
-  const bandShare = new Float64Array(FALSE_COLOR_BANDS.length);
-  const weightOf = (px: number) => (weights ? (invert ? 1 - weights[px] : weights[px]) : 1);
-  let total = 0, sumCb = 0, sumCr = 0;
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      const px = y * W + x;
-      const w = weightOf(px);
-      if (w <= 0.01) continue;
-      const i = px * 4;
-      const R = data[i], G = data[i + 1], B = data[i + 2];
-      const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
-      const yi = Math.min(255, Math.round(Y));
-      total += w;
-      lumaHist[yi] += w;
-      chan[0][R] += w; chan[1][G] += w; chan[2][B] += w;
-      const row = TH - 1 - Math.round((Y / 255) * (TH - 1));
-      wave[row * TW + Math.min(TW - 1, Math.floor((x / W) * TW))] += w;
-      const pc = Math.min(PW - 1, Math.floor((x / W) * PW));
-      parade[0][(TH - 1 - Math.round((R / 255) * (TH - 1))) * PW + pc] += w;
-      parade[1][(TH - 1 - Math.round((G / 255) * (TH - 1))) * PW + pc] += w;
-      parade[2][(TH - 1 - Math.round((B / 255) * (TH - 1))) * PW + pc] += w;
-      const cb = (B - Y) / 255 / 1.8556, cr = (R - Y) / 255 / 1.5748;
-      sumCb += cb * w; sumCr += cr * w;
-      const vx = Math.round(VS / 2 + cb * vecScale), vy = Math.round(VS / 2 - cr * vecScale);
-      if (vx >= 0 && vx < VS && vy >= 0 && vy < VS) {
-        const v = vy * VS + vx;
-        vecN[v] += w; vecR[v] += R * w; vecG[v] += G * w; vecB[v] += B * w;
-      }
-      const ire = (Y / 255) * 100;
-      const band = FALSE_COLOR_BANDS.findIndex((b) => ire >= b.from && ire < b.to);
-      bandShare[band < 0 ? FALSE_COLOR_BANDS.length - 1 : band] += w;
-    }
-  }
-  if (total === 0) return null;
+  const figures = await scopesOf(pixelsOf(canvas), weights ?? null, invert, which);
+  if (!figures) return null;
+  let nextTile = 0;
+  const tile = () => figures.tiles[nextTile++];
 
   const tiles = which.filter((n) => (SCOPE_NAMES as readonly string[]).includes(n));
   const cols = tiles.length > 4 ? 3 : 2;
@@ -726,27 +314,18 @@ const drawScopes = (canvas: HTMLCanvasElement, weights: Float32Array | null | un
     ctx.strokeStyle = color; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(ox, y); ctx.lineTo(ox + width, y); ctx.stroke();
   };
-  // Density plots: brightness follows the square root of the count so thin traces stay visible.
-  const density = (arr: Float32Array, width: number, ox: number, oy: number, rgb: [number, number, number]) => {
-    let peak = 0;
-    for (let k = 0; k < arr.length; k++) if (arr[k] > peak) peak = arr[k];
-    const img = ctx.createImageData(width, TH);
-    for (let k = 0; k < arr.length; k++) {
-      if (arr[k] <= 0) continue;
-      const a = Math.min(1, Math.sqrt(arr[k] / (peak * 0.35)));
-      img.data[k * 4] = rgb[0]; img.data[k * 4 + 1] = rgb[1]; img.data[k * 4 + 2] = rgb[2]; img.data[k * 4 + 3] = Math.round(a * 255);
-    }
-    const tmp = canvasFrom(width, TH);
-    tmp.ctx.putImageData(img, 0, 0);
+  const putTile = (t: ScopeTile, ox: number, oy: number) => {
+    const tmp = canvasFrom(t.width, t.height);
+    tmp.ctx.putImageData(new ImageData(t.pixels, t.width, t.height), 0, 0);
     ctx.drawImage(tmp.canvas, ox, oy);
   };
-  const fitImage = (pixels: Uint8ClampedArray<ArrayBuffer>, ox: number, oy: number) => {
+  const fitImage = (t: ScopeTile, ox: number, oy: number) => {
     const tmp = canvasFrom(W, H);
-    tmp.ctx.putImageData(new ImageData(pixels, W, H), 0, 0);
+    tmp.ctx.putImageData(new ImageData(t.pixels, W, H), 0, 0);
     const k = Math.min(TW / W, TH / H);
     ctx.drawImage(tmp.canvas, ox + (TW - W * k) / 2, oy + (TH - H * k) / 2, W * k, H * k);
   };
-  const histBars = (hists: Float64Array[], colors: string[], ox: number, oy: number, mode: GlobalCompositeOperation) => {
+  const histBars = (hists: number[][], colors: string[], ox: number, oy: number, mode: GlobalCompositeOperation) => {
     ctx.globalCompositeOperation = mode;
     hists.forEach((h, n) => {
       let cap = 0;
@@ -770,32 +349,20 @@ const drawScopes = (canvas: HTMLCanvasElement, weights: Float32Array | null | un
     ctx.fillStyle = '#000';
     ctx.fillRect(ox, oy, TW, TH);
     if (name === 'histogram') {
-      histBars([lumaHist], ['#d8d8d8'], ox, oy, 'source-over');
+      histBars([figures.hists!.luma], ['#d8d8d8'], ox, oy, 'source-over');
     } else if (name === 'rgb_histogram') {
-      histBars(chan, ['rgb(255,40,40)', 'rgb(40,255,40)', 'rgb(60,90,255)'], ox, oy, 'lighter');
+      histBars([figures.hists!.r, figures.hists!.g, figures.hists!.b], ['rgb(255,40,40)', 'rgb(40,255,40)', 'rgb(60,90,255)'], ox, oy, 'lighter');
     } else if (name === 'waveform') {
-      density(wave, TW, ox, oy, [120, 255, 140]);
+      putTile(tile(), ox, oy);
       for (const q of [0, 0.25, 0.5, 0.75, 1]) hLine(ox, oy, q);
     } else if (name === 'parade') {
-      density(parade[0], PW, ox, oy, [255, 70, 70]);
-      density(parade[1], PW, ox + PW, oy, [70, 255, 70]);
-      density(parade[2], PW, ox + 2 * PW, oy, [90, 120, 255]);
+      putTile(tile(), ox, oy);
+      putTile(tile(), ox + PW, oy);
+      putTile(tile(), ox + 2 * PW, oy);
       for (const q of [0, 0.25, 0.5, 0.75, 1]) hLine(ox, oy, q);
     } else if (name === 'vectorscope') {
       const cx = ox + TW / 2, cy = oy + TH / 2;
-      const img = ctx.createImageData(VS, VS);
-      let peak = 0;
-      for (let k = 0; k < vecN.length; k++) if (vecN[k] > peak) peak = vecN[k];
-      for (let k = 0; k < vecN.length; k++) {
-        if (vecN[k] <= 0) continue;
-        const r = vecR[k] / vecN[k], g = vecG[k] / vecN[k], b = vecB[k] / vecN[k];
-        const m = Math.max(r, g, b, 1);
-        img.data[k * 4] = (r / m) * 255; img.data[k * 4 + 1] = (g / m) * 255; img.data[k * 4 + 2] = (b / m) * 255;
-        img.data[k * 4 + 3] = Math.round(Math.min(1, 0.35 + Math.sqrt(vecN[k] / (peak * 0.3))) * 255);
-      }
-      const tmp = canvasFrom(VS, VS);
-      tmp.ctx.putImageData(img, 0, 0);
-      ctx.drawImage(tmp.canvas, ox + (TW - VS) / 2, oy);
+      putTile(tile(), ox + (TW - VS) / 2, oy);
       ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1;
       for (const c of [0.1, 0.2, 0.3, 0.4]) { ctx.beginPath(); ctx.arc(cx, cy, c * vecScale, 0, Math.PI * 2); ctx.stroke(); }
       ctx.beginPath(); ctx.moveTo(cx - VS / 2, cy); ctx.lineTo(cx + VS / 2, cy); ctx.moveTo(cx, cy - VS / 2); ctx.lineTo(cx, cy + VS / 2); ctx.stroke();
@@ -811,53 +378,22 @@ const drawScopes = (canvas: HTMLCanvasElement, weights: Float32Array | null | un
         ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.fillText(label, tx + 7, ty - 6);
       }
     } else if (name === 'false_color' || name === 'luma') {
-      const out = new Uint8ClampedArray(W * H * 4);
-      for (let px = 0; px < W * H; px++) {
-        const i = px * 4;
-        const Y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-        let rgb: [number, number, number] = [Y, Y, Y];
-        if (name === 'false_color') {
-          const ire = (Y / 255) * 100;
-          const band = FALSE_COLOR_BANDS.find((b) => ire >= b.from && ire < b.to) ?? FALSE_COLOR_BANDS[FALSE_COLOR_BANDS.length - 1];
-          rgb = band.rgb[0] + band.rgb[1] + band.rgb[2] === 0 ? [Y * 0.55, Y * 0.55, Y * 0.55] : band.rgb;
-        }
-        const dim = 0.2 + 0.8 * Math.min(1, Math.max(0, weightOf(px) * 1.2));
-        out[i] = rgb[0] * dim; out[i + 1] = rgb[1] * dim; out[i + 2] = rgb[2] * dim; out[i + 3] = 255;
-      }
-      fitImage(out, ox, oy);
+      fitImage(tile(), ox, oy);
     }
     ctx.strokeStyle = 'rgba(255,255,255,0.35)';
     ctx.strokeRect(ox + 0.5, oy + 0.5, TW - 1, TH - 1);
   });
 
-  const round1 = (v: number) => Math.round(v * 10) / 10;
-  const meanCb = sumCb / total, meanCr = sumCr / total;
-  const angle = ((Math.atan2(meanCr, meanCb) * 180) / Math.PI + 360) % 360;
-  return {
-    canvas: panel,
-    false_color_share_pct: Object.fromEntries(FALSE_COLOR_BANDS.map((b, k) => [b.name, round1((bandShare[k] / total) * 100)])),
-    vectorscope: {
-      mean_angle_deg: round1(angle),
-      mean_chroma: Math.round(Math.hypot(meanCb, meanCr) * 1000) / 1000,
-      skin_line_offset_deg: round1(((angle - SKIN_LINE_DEG + 540) % 360) - 180),
-      note: 'angle counter-clockwise from +Cb (blue); red sits near 103, yellow near 175, the skin line is drawn at 123; chroma 0 is neutral grey, 0.4 is the outer ring',
-    },
-  };
+  return { canvas: panel, false_color_share_pct: figures.false_color_share_pct, vectorscope: figures.vectorscope };
 };
 
 // Photo quality measurement (assess_photos). Sharpness is the mean squared Laplacian of the luminance of
 // a 1200 px frame: the more fine detail, the higher. The values only compare photos measured the same way.
 // When faces are measured the frame is 2000 px, so a small face still has enough pixels to tell sharp from soft.
-// match_style measures renders of this size, and tries at most this many times per photo to reach its targets.
+// match_style measures renders of this size.
 const MATCH_SIDE = 480;
-const MATCH_ROUNDS = 7;
-// match_style never lets the lightest 5% of a photo go above this while brightening it.
-const HEADROOM = 238;
 const ASSESS_SIDE = 1200;
 const ASSESS_SIDE_FACES = 2000;
-// A camera (told apart by file type here) needs this many photos before it is ranked against its own kind;
-// RAW files of different sensors render with very different amounts of fine detail at the same size.
-const ASSESS_MIN_GROUP = 8;
 const FACE_REGION_PARTS = ['faceSkin', 'eyebrows', 'eyeWhites', 'iris', 'lips', 'teeth', 'nose'];
 
 type AssessRow = {
@@ -885,132 +421,29 @@ type AssessRow = {
   reason?: string;
 };
 
-const lumaPlane = (rgba: Uint8ClampedArray, pixels: number) => {
-  const out = new Float32Array(pixels);
-  for (let i = 0; i < pixels; i++) out[i] = 0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2];
-  return out;
-};
-
-// Energy over a region, or only over the pixels set in `keep`.
-const laplacianEnergy = (luma: Float32Array, W: number, H: number, keep: Uint8Array | null, x0 = 0, y0 = 0, x1 = W, y1 = H) => {
-  let sum = 0;
-  let count = 0;
-  for (let y = Math.max(1, y0); y < Math.min(H - 1, y1); y++) {
-    for (let x = Math.max(1, x0); x < Math.min(W - 1, x1); x++) {
-      const i = y * W + x;
-      if (keep && !keep[i]) continue;
-      const l = 4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - W] - luma[i + W];
-      sum += l * l;
-      count++;
-    }
-  }
-  return { energy: count ? sum / count : 0, count };
-};
-
-// Energy of each tile of a 6x6 grid, ascending. The flattest tiles show how much of the energy is noise; the
-// sharpest ones show the detail of the subject.
-const tileEnergies = (luma: Float32Array, W: number, H: number) => {
-  const G = 6;
-  const energies: number[] = [];
-  for (let gy = 0; gy < G; gy++) {
-    for (let gx = 0; gx < G; gx++) {
-      const { energy, count } = laplacianEnergy(luma, W, H, null, Math.floor((gx * W) / G), Math.floor((gy * H) / G), Math.floor(((gx + 1) * W) / G), Math.floor(((gy + 1) * H) / G));
-      if (count > 0) energies.push(energy);
-    }
-  }
-  return energies.sort((a, b) => a - b);
-};
-
-// Sharpness of each face in a face mask (white = face), largest first. The mask is shrunk a few pixels so the
-// border against the background does not pass for detail.
-const faceSharpness = (gray: Uint8Array, luma: Float32Array, W: number, H: number) => {
-  let bin = new Uint8Array(W * H);
-  for (let i = 0; i < bin.length; i++) if (gray[i] > 127) bin[i] = 1;
-  const shrink = Math.max(3, Math.round((3 * Math.max(W, H)) / ASSESS_SIDE));
-  for (let k = 0; k < shrink; k++) bin = morph3(bin, W, H, false);
-  const { labels, areas, count } = labelComponents(bin, W, H);
-  const faces: Array<{ area_pct: number; sharp: number }> = [];
-  for (let c = 1; c <= count; c++) {
-    if (areas[c] < W * H * 0.0015) continue;
-    const keep = new Uint8Array(W * H);
-    for (let i = 0; i < keep.length; i++) if (labels[i] === c) keep[i] = 1;
-    faces.push({ area_pct: Math.round((areas[c] / (W * H)) * 1000) / 10, sharp: laplacianEnergy(luma, W, H, keep).energy });
-  }
-  return faces.sort((a, b) => b.area_pct - a.area_pct);
-};
-
-const quantileOf = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0);
 const round1 = (v: number) => Math.round(v * 10) / 10;
 
-const groupOf = (path: string) => (/\.([^.\/]+)$/.exec(path)?.[1] ?? '').toLowerCase();
+type Ranked = { reference: number; group: string; noisy: boolean; z: number; quality: number; suspect_blurry: boolean; reason: string | null; stars: number };
 
-// Rank a set of measured photos. Sharpness decides most of the score; exposure and overall detail the rest.
-// A photo is a blur suspect when its reference sharpness (main face, else sharpest region) is far below that of its
-// own kind: photos of one file type (one camera) are compared with each other, so a sensor that renders less fine
-// detail is not flagged for being itself. A type with too few photos is compared with the whole set.
-// `side` is the frame size the photos were measured at; the absolute noise limit grows with it.
-const rankAssessments = (rows: AssessRow[], side = ASSESS_SIDE) => {
+// Rank a set of measured photos (mcp_calc rank): sharpness against the photos of the same file type, exposure and
+// overall detail; blur suspects and noisy frames are flagged. The figures are added to each measured row, in the
+// order the rows always listed them. `side` is the frame size the photos were measured at.
+const rankAssessments = async (rows: AssessRow[], side = ASSESS_SIDE) => {
   const ok = rows.filter((r) => r.ok);
-  for (const r of ok) {
-    r.reference = r.sharp_face ?? r.sharp_region ?? 0;
-    r.group = groupOf(r.path);
-  }
-  const sortedLogs = (set: AssessRow[]) => set.map((r) => Math.log1p(r.reference!)).sort((a, b) => a - b);
-  const groupStats = (set: AssessRow[]) => {
-    const sorted = sortedLogs(set);
-    const median = quantileOf(sorted, 0.5);
-    return {
-      sorted,
-      median,
-      spread: quantileOf(sorted.map((v) => Math.abs(v - median)).sort((a, b) => a - b), 0.5) * 1.4826 || 0.1,
-      globals: set.map((r) => r.sharp_global ?? 0),
-      medianFloor: quantileOf(set.map((r) => r.noise_floor ?? 0).sort((a, b) => a - b), 0.5),
-    };
-  };
-  const overall = groupStats(ok);
-  const groups = new Map<string, ReturnType<typeof groupStats>>();
-  for (const g of new Set(ok.map((r) => r.group!))) {
-    const members = ok.filter((r) => r.group === g);
-    if (members.length >= ASSESS_MIN_GROUP && members.length < ok.length) groups.set(g, groupStats(members));
-  }
-  const below = (values: number[], v: number) => values.filter((x) => x < v).length / Math.max(1, values.length - 1);
-  const enough = ok.length >= 8;
-  const noiseLimit = 60 * (side / ASSESS_SIDE);
-  for (const r of ok) {
-    const st = groups.get(r.group!) ?? overall;
-    r.noisy = enough && (r.noise_floor ?? 0) > Math.max(noiseLimit, 4 * st.medianFloor);
-    if (r.noisy) r.reason = 'unusually noisy or patterned: look at it before trusting any figure';
-    r.z = Math.round(((Math.log1p(r.reference!) - st.median) / st.spread) * 100) / 100;
-    const clipped = (r.clipped_shadows_pct ?? 0) + (r.clipped_highlights_pct ?? 0);
-    let exposure = 1 - Math.min(1, clipped / 30);
-    if ((r.luma_mean ?? 128) < 35) exposure *= 0.6;
-    if ((r.luma_mean ?? 128) > 215) exposure *= 0.7;
-    r.quality = Math.round(100 * (0.65 * below(st.sorted, Math.log1p(r.reference!)) + 0.15 * below(st.globals, r.sharp_global ?? 0) + 0.2 * exposure));
-    // A face far softer than the frame is only a suspect when it is also soft for its kind: a chandelier or a
-    // lamp makes the frame's sharpest region huge and any ordinary face look soft next to it.
-    const softFace = (r.faces ?? 0) > 0 && r.face_vs_frame != null && r.face_vs_frame < 0.12 && r.z < -1;
-    // Inside one kind roughly one photo in ten sits 1.2 spreads below the middle without being blurry, so a plain
-    // z limit is not enough: the photo must also hold under half of the typical sharpness of its kind.
-    const farBelow = r.z < -2 && r.reference! < 0.5 * Math.expm1(st.median);
-    r.suspect_blurry = enough && (farBelow || softFace);
-    if (r.suspect_blurry && !r.noisy) r.reason = softFace ? 'the face is far softer than the rest of the frame' : 'far softer than the rest of its kind';
-  }
-  const order = [...ok].sort((a, b) => b.quality! - a.quality!);
-  order.forEach((r, i) => {
-    const f = i / order.length;
-    r.stars = f < 0.08 ? 5 : f < 0.25 ? 4 : f < 0.6 ? 3 : f < 0.85 ? 2 : 1;
-    if (r.suspect_blurry) r.stars = 1;
-    // A photo whose flattest areas are far noisier than the rest of the set is not a sharp photo, however much
-    // "detail" it seems to have: cap it and ask for a look.
-    if (r.noisy) r.stars = Math.min(r.stars, 2);
+  const ranked = await calc<{ rows: Ranked[]; reference: Record<string, number>; by_group: Record<string, Record<string, number>>; enough: boolean }>('rank', { rows, side });
+  ok.forEach((r, i) => {
+    const x = ranked.rows[i];
+    r.reference = x.reference;
+    r.group = x.group;
+    r.noisy = x.noisy;
+    if (x.noisy && x.reason) r.reason = x.reason;
+    r.z = x.z;
+    r.quality = x.quality;
+    r.suspect_blurry = x.suspect_blurry;
+    if (!x.noisy && x.reason) r.reason = x.reason;
+    r.stars = x.stars;
   });
-  const reference = (st: ReturnType<typeof groupStats>) => ({ median: round1(Math.expm1(st.median)), p10: round1(Math.expm1(quantileOf(st.sorted, 0.1))), p90: round1(Math.expm1(quantileOf(st.sorted, 0.9))) });
-  return {
-    ok,
-    reference: reference(overall),
-    by_group: Object.fromEntries([...groups].map(([g, st]) => [g, { photos: st.sorted.length, ...reference(st) }])),
-    enough,
-  };
+  return { ok, reference: ranked.reference, by_group: ranked.by_group, enough: ranked.enough };
 };
 
 export function useMcpBridge(handlers: McpHandlers) {
@@ -1159,7 +592,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           maxDimension,
         });
         const bitmap = await bytesToBitmap(buffer, 'image/jpeg');
-        if (attempt >= 2 || !looksIncomplete(bitmap)) return bitmap;
+        if (attempt >= 2 || !(await looksIncomplete(bitmap))) return bitmap;
         note(`render looks incomplete (blank edge), asking again (${attempt + 1})`);
         bitmap.close();
         await sleep(1500);
@@ -1176,40 +609,15 @@ export function useMcpBridge(handlers: McpHandlers) {
       return { width, height, long: Math.max(width, height) };
     };
 
-    const toPixelParams = (type: string, params: Args, dim: { width: number; height: number; long: number }) => {
-      const p = { ...params };
-      const px = (key: string, axis: 'width' | 'height') => {
-        if (typeof p[key] === 'number') p[key] = p[key] * dim[axis];
-      };
-      if (type === Mask.Linear) {
-        px('startX', 'width');
-        px('startY', 'height');
-        px('endX', 'width');
-        px('endY', 'height');
-        // range is half the width of the fade: a fraction of the short edge (as the editor's own default, 0.1);
-        // a value above 1 is taken as pixels, as older callers sent it.
-        if (typeof p.range === 'number' && p.range <= 1) p.range = p.range * Math.min(dim.width, dim.height);
-      } else if (type === Mask.Radial) {
-        px('centerX', 'width');
-        px('centerY', 'height');
-        px('radiusX', 'width');
-        px('radiusY', 'width');
-      }
-      return p;
-    };
+    // Fractions of the image (linear and radial masks, brush strokes) to image pixels (mcp_calc mask_params and
+    // mask_lines). A linear range of 1 or less is a fraction of the short edge; above 1 it is taken as pixels.
+    type Dim = { width: number; height: number; long: number };
+    const toPixelParams = async (type: string, params: Args, dim: Dim): Promise<Args> => ({
+      ...params,
+      ...(await calc<Args>('mask_params', { type, params, dim })),
+    });
 
-    const toLines = (lines: any[], dim: { width: number; height: number; long: number }) =>
-      lines.map((line) => {
-        if (!Array.isArray(line.points) || line.points.length === 0) fail('Brush strokes need at least one point');
-        const flow = typeof line.flow === 'number' ? { flow: line.flow } : {};
-        return {
-          tool: line.tool === 'eraser' ? 'eraser' : 'brush',
-          brushSize: Math.max(1, (line.size ?? 0.03) * dim.long),
-          feather: line.feather ?? 0.5,
-          ...flow,
-          points: line.points.map((pt: any) => ({ x: pt.x * dim.width, y: pt.y * dim.height })),
-        };
-      });
+    const toLines = (lines: any[], dim: Dim) => calc<any[]>('mask_lines', { lines, dim });
 
     const setMasks = (mutate: (masks: MaskContainer[]) => MaskContainer[]) =>
       toolsRef.current.setAdjustments((prev: Adjustments) => ({ ...prev, masks: mutate(prev.masks || []) }));
@@ -1292,14 +700,9 @@ export function useMcpBridge(handlers: McpHandlers) {
 
     // Where the mask lands and how the pixels inside and outside it look, as numbers.
     const maskReport = (base: ImageBitmap, overlay: ImageBitmap | null) => {
-      const cov = coverageOf(overlay, base.width, base.height);
       // The side limit is the longer edge: with the width a portrait frame would shrink and drift off its weights.
       const baseCanvas = smallCanvas(base, 0, 0, base.width, base.height, Math.max(base.width, base.height));
-      return {
-        ...cov.summary,
-        inside_mask: statsOf(baseCanvas, cov.weights),
-        outside_mask: statsOf(baseCanvas, cov.weights, true),
-      };
+      return maskReportOf(pixelsOf(baseCanvas), overlayPixels(overlay, base.width, base.height));
     };
 
     const overlayImage = async (path: string, maskId: string, maxDimension: number) => {
@@ -1307,7 +710,7 @@ export function useMcpBridge(handlers: McpHandlers) {
       const { canvas, ctx } = canvasFrom(base.width, base.height);
       ctx.drawImage(base, 0, 0);
       if (overlay) ctx.drawImage(overlay, 0, 0, base.width, base.height);
-      const report = maskReport(base, overlay);
+      const report = await maskReport(base, overlay);
       const result = { canvas, width: base.width, height: base.height, empty: !overlay, report };
       base.close();
       overlay?.close();
@@ -1329,7 +732,7 @@ export function useMcpBridge(handlers: McpHandlers) {
       let kind: 'frame' | 'face' = 'frame';
       if (spec.mask_id) {
         const { base, overlay } = await overlayParts(image.path, spec.mask_id, maxDim);
-        const cov = coverageOf(overlay, base.width, base.height);
+        const cov = await coverageFrom(overlay, base.width, base.height);
         bitmap = base;
         weights = cov.weights;
         Object.assign(info, { name: spec.name ?? spec.mask_id, source: `mask ${spec.mask_id}`, coverage_pct: cov.summary.coverage_pct });
@@ -1398,7 +801,7 @@ export function useMcpBridge(handlers: McpHandlers) {
       return canvas;
     };
 
-    // AI silhouette of the dress, then cleaned with the photo's own pixels (see cleanDress).
+    // AI silhouette of the dress, then cleaned with the photo's own pixels (mcp_calc clean_dress).
     const dressSilhouette = async (path: string, containerId: string, subMaskId: string, userPrompt: string | undefined, options: DressCleanOptions) => {
       const ai = toolsRef.current.ai;
       const readData = () =>
@@ -1460,7 +863,7 @@ export function useMcpBridge(handlers: McpHandlers) {
         const photoCanvas = canvasFrom(W, H);
         photoCanvas.ctx.drawImage(photo, 0, 0);
         const rgba = photoCanvas.ctx.getImageData(0, 0, W, H).data;
-        const out = cleanDress(gray, rgba, W, H, options);
+        const out = await cleanDressOf(gray, { data: rgba, width: W, height: H }, options);
         if (out.report.empty) {
           report = { ...out.report, warning: 'Cleaning removed everything, so the AI silhouette was kept. Try chroma_scale above 1, or drop region/exclude.' };
         } else {
@@ -1482,23 +885,13 @@ export function useMcpBridge(handlers: McpHandlers) {
       return { found: true, prompt: used, ...report };
     };
 
-    // Render at a small size and measure the look of what it shows (match_style).
-    const lookAt = async (path: string, adjustments: Adjustments, side: number): Promise<Look> => {
-      const bitmap = await render(path, adjustments, side);
-      const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, side);
-      bitmap.close();
-      const data = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, small.width, small.height).data;
-      return lookOf(data, small.width * small.height);
-    };
-
-    // A render with its measurements: the look (tone and colour casts) and the palette (whites, blacks, colour families).
-    const readAt = async (path: string, adjustments: Adjustments, side: number) => {
+    // A render with its measurements (mcp_calc read): the look (tone and colour casts), the palette (whites, blacks,
+    // colour families), each as figures and in words, and the brief match_style reports.
+    const readAt = async (path: string, adjustments: Adjustments, side: number): Promise<Reading & { canvas: HTMLCanvasElement }> => {
       const bitmap = await render(path, adjustments, side);
       const canvas = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, side);
       bitmap.close();
-      const data = (canvas.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, canvas.width, canvas.height).data;
-      const pixels = canvas.width * canvas.height;
-      return { canvas, look: lookOf(data, pixels), palette: paletteOf(data, pixels) };
+      return { canvas, ...(await readPixels(pixelsOf(canvas))) };
     };
 
     // The sliders that make up a look; style_photo reset clears these and leaves masks, crop and detail alone.
@@ -1558,135 +951,27 @@ export function useMcpBridge(handlers: McpHandlers) {
       return out;
     };
 
-    const brief = (look: Look | Targets) => {
-      const t = 'luma' in look
-        ? { p5: look.luma.p5, p50: look.luma.p50, p95: look.luma.p95, warm: look.mids[0], green: look.mids[1], saturation: look.saturation }
-        : { p5: look.p5, p50: look.p50, p95: look.p95, warm: look.mids[0], green: look.mids[1], saturation: look.saturation };
-      return {
-        shadows_p5: Math.round(t.p5),
-        brightness_p50: Math.round(t.p50),
-        highlights_p95: Math.round(t.p95),
-        warm: round1(t.warm),
-        green: round1(t.green),
-        saturation_pct: round1(t.saturation),
-      };
-    };
-
-    // Move one photo's sliders until its render reaches the targets; nothing is written to the photo here.
-    // The sliders respond to each other (brightness moves the highlights, contrast moves the blacks), so the work is
-    // staged: first exposure, contrast, colour and saturation, then the ends of the tonal range and the shadow and
-    // highlight colours. The best candidate of all rounds is kept, never just the last one.
-    const solveStyle = async (image: ImageFile, neutral: Adjustments, own: Look, target: Targets, groups: Set<string>) => {
-      const knobs = {
-        exposure: new Knob(0, -1.5, 1.5, 35, 0.5),
-        contrast: new Knob(0, -50, 50, 0.35, 12),
-        highlights: new Knob(0, -100, 30, 0.35, 20),
-        blacks: new Knob(0, -50, 50, 0.25, 12),
-        temperature: new Knob(0, -60, 60, 1.2, 10),
-        tint: new Knob(0, -60, 60, -0.8, 10),
-        saturation: new Knob(0, -60, 60, 0.25, 12),
-      };
-      const shadows = new Grade(0.08, 20);
-      const highlights = new Grade(0.15, 20);
-      const patchOf = () => {
-        const patch: Record<string, any> = {};
-        if (groups.has('tone')) {
-          patch.exposure = Math.round(knobs.exposure.value * 100) / 100;
-          patch.contrast = Math.round(knobs.contrast.value);
-          patch.highlights = Math.round(knobs.highlights.value);
-          patch.blacks = Math.round(knobs.blacks.value);
-        }
-        if (groups.has('color')) {
-          patch.temperature = Math.round(knobs.temperature.value);
-          patch.tint = Math.round(knobs.tint.value);
-        }
-        if (groups.has('saturation')) {
-          patch.saturation = Math.round(knobs.saturation.value);
-          patch.vibrance = Math.round(knobs.saturation.value * 0.5);
-        }
-        if (groups.has('grading')) {
-          patch.colorGrading = {
-            shadows: { hue: shadows.hue, saturation: shadows.saturation },
-            highlights: { hue: highlights.hue, saturation: highlights.saturation },
-          };
-        }
-        return patch;
-      };
-      // Each measured figure with the tolerance inside which it counts as reached. `below` means lower is fine too.
-      const errors = (look: Look) => {
-        const e: Array<{ name: string; got: number; want: number; tol: number; below?: boolean }> = [];
-        const add = (name: string, got: number, want: number, tol: number, below = false) => e.push({ name, got, want, tol, below });
-        if (groups.has('tone')) {
-          add('brightness', look.luma.p50, target.p50, 4);
-          add('contrast', look.luma.p75 - look.luma.p25, target.p75 - target.p25, 8);
-          // The ends only count when they are worse than the target: a highlight below it, or blacks deeper than it, is fine.
-          add('highlights', look.luma.p95, target.p95, 6, true);
-          add('blacks', look.luma.p5, target.p5, 6, true);
-        }
-        if (groups.has('color')) {
-          add('warmth', look.mids[0], target.mids[0], 3);
-          add('green-magenta', look.mids[1], target.mids[1], 2.5);
-        }
-        if (groups.has('saturation')) add('saturation', look.saturation, target.saturation, 3);
-        if (groups.has('grading')) {
-          add('shadow tint warm', look.shadows[0] - look.mids[0], target.dShadows[0], 4);
-          add('shadow tint green', look.shadows[1] - look.mids[1], target.dShadows[1], 4);
-          add('highlight tint warm', look.highlights[0] - look.mids[0], target.dHighlights[0], 4);
-          add('highlight tint green', look.highlights[1] - look.mids[1], target.dHighlights[1], 4);
-        }
-        return e;
-      };
-      const miss = (x: { got: number; want: number; below?: boolean }) => {
-        const d = x.got - x.want;
-        return x.below ? Math.max(0, d) : Math.abs(d);
-      };
-      let look = own;
-      let best: { patch: Record<string, any>; look: Look; score: number } | null = null;
-      let rounds = 0;
+    // Move one photo's sliders until its render reaches the targets; nothing is written to the photo here. The
+    // decisions are made in Rust (mcp_calc style_begin and style_step): each step reads the render of the patch the
+    // solver holds and either hands back the next one or, when done, the best candidate of all rounds.
+    type StyleSolver = { patch: Record<string, any> } & Record<string, unknown>;
+    type StyleStep =
+      | { state: 'next'; solver: StyleSolver }
+      | { state: 'done'; patch: Record<string, any>; look: Look; rounds: number; missed: string[]; brief: Brief };
+    const solveStyle = async (image: ImageFile, neutral: Adjustments, target: Targets, groups: Set<string>) => {
+      let solver = await calc<StyleSolver>('style_begin', { target, groups: [...groups] });
       for (;;) {
-        const patch = patchOf();
-        look = await lookAt(image.path, deepMerge(neutral, patch), MATCH_SIDE);
-        rounds++;
-        const e = errors(look);
-        const score = e.reduce((sum, x) => sum + Math.min(3, miss(x) / x.tol), 0);
-        if (!best || score < best.score) best = { patch, look, score };
-        if (e.every((x) => miss(x) <= x.tol) || rounds >= MATCH_ROUNDS) break;
-        // Exposure first. When the highlights are about to clip, the middle gives way: a flash photo of a dark room is
-        // brightened only as far as its highlights allow. The other sliders only learn how they respond while
-        // exposure is barely moving, because a big exposure step changes every figure at once.
-        const late = rounds >= 3;
-        const before = knobs.exposure.value;
-        if (groups.has('tone')) {
-          const over = look.luma.p95 - HEADROOM;
-          knobs.exposure.step(look.luma.p50, over > 0 ? Math.min(target.p50, look.luma.p50 - over * 0.8) : target.p50);
-        }
-        const calm = Math.abs(knobs.exposure.value - before) < 0.15;
-        if (groups.has('tone')) {
-          knobs.contrast.step(look.luma.p75 - look.luma.p25, target.p75 - target.p25, 0.5, calm);
-          if (late) {
-            if (look.luma.p95 > target.p95 + 6) knobs.highlights.step(look.luma.p95, target.p95, 0.6, calm);
-            if (look.luma.p5 > target.p5 + 6) knobs.blacks.step(look.luma.p5, target.p5, 0.5, calm);
-          }
-        }
-        if (groups.has('color')) {
-          knobs.temperature.step(look.mids[0], target.mids[0], 0.65, calm);
-          knobs.tint.step(look.mids[1], target.mids[1], 0.65, calm);
-        }
-        if (groups.has('saturation')) knobs.saturation.step(look.saturation, target.saturation, 0.65, calm);
-        if (groups.has('grading') && late) {
-          shadows.step([look.shadows[0] - look.mids[0], look.shadows[1] - look.mids[1]], target.dShadows);
-          highlights.step([look.highlights[0] - look.mids[0], look.highlights[1] - look.mids[1]], target.dHighlights);
-        }
+        const { look } = await readAt(image.path, deepMerge(neutral, solver.patch), MATCH_SIDE);
+        const step = await calc<StyleStep>('style_step', { solver, look });
+        if (step.state === 'done') return { patch: step.patch, look: step.look, rounds: step.rounds, missed: step.missed, brief: step.brief };
+        solver = step.solver;
       }
-      const chosen = best!;
-      const missed = errors(chosen.look).filter((x) => miss(x) > 2 * x.tol);
-      return { patch: chosen.patch, look: chosen.look, rounds, missed: missed.map((x) => `${x.name} ${round1(x.got)} against a target of ${round1(x.want)}`) };
     };
 
     // Inside of a mask as the render shows it: mean colour, luminance and saturation (what analyze_photo reports).
     const measureMask = async (path: string, maskId: string) => {
       const { base, overlay } = await overlayParts(path, maskId, 400);
-      const rep: any = maskReport(base, overlay);
+      const rep: any = await maskReport(base, overlay);
       base.close();
       overlay?.close();
       return rep.inside_mask as { mean_rgb?: number[]; luminance?: { mean: number }; saturation_pct?: number; warm_minus_cool?: number } | undefined;
@@ -1758,22 +1043,11 @@ export function useMcpBridge(handlers: McpHandlers) {
       const frame = await render(image.path, plain, wantFaces ? ASSESS_SIDE_FACES : ASSESS_SIDE);
       const W = frame.width;
       const H = frame.height;
-      const { canvas, ctx } = canvasFrom(W, H);
+      const { ctx } = canvasFrom(W, H);
       ctx.drawImage(frame, 0, 0);
       frame.close();
-      const luma = lumaPlane(ctx.getImageData(0, 0, W, H).data, W * H);
-      const stats = statsOf(canvas);
-      // Noise looks like detail to a Laplacian, so the flattest tiles set a floor that is taken off every figure.
-      const tiles = tileEnergies(luma, W, H);
-      const floor = quantileOf(tiles, 0.1);
-      row.noise_floor = round1(floor);
-      row.sharp_global = round1(Math.max(0, laplacianEnergy(luma, W, H, null).energy - floor));
-      row.sharp_region = round1(Math.max(0, quantileOf(tiles, 0.9) - floor));
-      row.luma_mean = stats?.luminance.mean;
-      row.clipped_shadows_pct = stats?.clipped_shadows_pct;
-      row.clipped_highlights_pct = stats?.clipped_highlights_pct;
-      row.faces = 0;
-      row.sharp_face = null;
+      // The face mask at the frame's size, when one was found and lines up with the frame.
+      let gray: Uint8Array | null = null;
       if (maskData) {
         const maskBitmap = await createImageBitmap(await (await fetch(maskData)).blob());
         if (Math.abs(maskBitmap.width / maskBitmap.height - W / H) > 0.03) {
@@ -1782,21 +1056,16 @@ export function useMcpBridge(handlers: McpHandlers) {
           const g = canvasFrom(W, H);
           g.ctx.drawImage(maskBitmap, 0, 0, W, H);
           const px = g.ctx.getImageData(0, 0, W, H).data;
-          const gray = new Uint8Array(W * H);
+          gray = new Uint8Array(W * H);
           for (let i = 0; i < gray.length; i++) gray[i] = px[i * 4];
-          const faces = faceSharpness(gray, luma, W, H);
-          row.faces = faces.length;
-          if (faces.length) {
-            row.sharp_face = round1(Math.max(0, faces[0].sharp - floor));
-            row.face_area_pct = faces[0].area_pct;
-            // Faces far softer than the rest of the frame mean the focus landed elsewhere.
-            row.face_vs_frame = row.sharp_region! > 1 ? Math.round((row.sharp_face / row.sharp_region!) * 100) / 100 : null;
-          } else {
-            note = 'the face found is too small to measure; ranked on the sharpest region';
-          }
         }
         maskBitmap.close();
       }
+      // Sharpness (with the noise floor taken off), exposure and the largest face (mcp_calc assess). A face too
+      // small to measure comes back as a note, which outranks the note of the face search.
+      const { note: measuredNote, ...figures } = await assessPixels({ data: ctx.getImageData(0, 0, W, H).data, width: W, height: H }, gray);
+      Object.assign(row, figures);
+      note = (measuredNote as string | undefined) ?? note;
       if (note) row.note = note;
       return row;
     };
@@ -2158,13 +1427,13 @@ export function useMcpBridge(handlers: McpHandlers) {
             cursor += c.dw;
           }
           const active = editor().selectedImage;
-          const analysis = Object.fromEntries(
-            cropped.map((c, i) => {
-              const small = smallCanvas(c.bitmap, c.sx, c.sy, c.sw, c.sh);
-              return [sources[i].label, { ...statsOf(small), luma_grid_3x3: lumaGrid(small) }];
-            }),
-          );
-          const incomplete = sources.some(({ bitmap }) => looksIncomplete(bitmap));
+          const analysis: Record<string, unknown> = {};
+          for (const [i, c] of cropped.entries()) {
+            const m = await measurePixels(pixelsOf(smallCanvas(c.bitmap, c.sx, c.sy, c.sw, c.sh)), null, false, { grid: true });
+            analysis[sources[i].label] = { ...m.stats, luma_grid_3x3: m.grid };
+          }
+          let incomplete = false;
+          for (const { bitmap } of sources) incomplete = incomplete || (await looksIncomplete(bitmap));
           // Full-size decoded frames hold tens of megabytes each; do not wait for the garbage collector.
           sources.forEach(({ bitmap }) => bitmap.close());
           return {
@@ -2202,7 +1471,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           const generators: Array<() => Promise<void>> = [];
           const containerId = uuidv4();
           const dressReports: Record<string, unknown>[] = [];
-          const subMasks = specs.map((spec) => {
+          const subMasks: SubMask[] = [];
+          for (const spec of specs) {
             if (!allowed.has(spec.type)) fail(`Unsupported mask type ${spec.type}`);
             const isDress = spec.type === 'ai-dress';
             const sm: any = createSubMask(isDress ? Mask.AiText : spec.type, { width: dim.width, height: dim.height }, spec.mode);
@@ -2219,7 +1489,7 @@ export function useMcpBridge(handlers: McpHandlers) {
                 dressReports.push(await dressSilhouette(s.path, containerId, sm.id, params.prompt, options));
               });
             } else if (spec.type === Mask.Brush) {
-              sm.parameters = { lines: toLines(params.lines ?? [], dim) };
+              sm.parameters = { lines: await toLines(params.lines ?? [], dim) };
             } else if (spec.type === Mask.AiText) {
               if (!params.prompt) fail('ai-text needs params.prompt');
               sm.parameters = { ...sm.parameters, prompt: params.prompt, grow: params.grow ?? 0, feather: params.feather ?? 0 };
@@ -2245,12 +1515,12 @@ export function useMcpBridge(handlers: McpHandlers) {
             } else {
               // Without a range the component would keep a fixed 50 px fade, a hard line on a big photo.
               const given = spec.type === Mask.Linear && params.range === undefined ? { ...params, range: 0.1 } : params;
-              sm.parameters = toPixelParams(spec.type, { ...sm.parameters, ...given }, dim);
+              sm.parameters = await toPixelParams(spec.type, { ...sm.parameters, ...given }, dim);
             }
             if (typeof spec.invert === 'boolean') sm.invert = spec.invert;
             if (typeof spec.opacity === 'number') sm.opacity = spec.opacity;
-            return sm as SubMask;
-          });
+            subMasks.push(sm as SubMask);
+          }
           const container: MaskContainer = {
             ...INITIAL_MASK_CONTAINER,
             id: containerId,
@@ -2300,7 +1570,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           if ((dressReports.length || aiIds.size > 0) && args.check !== false) {
             // Numbers an agent without eyes can act on: where the mask landed and what it covers.
             const { base, overlay } = await overlayParts(s.path, container.id, 400);
-            const rep: any = maskReport(base, overlay);
+            const rep: any = await maskReport(base, overlay);
             base.close();
             overlay?.close();
             check = {
@@ -2350,6 +1620,15 @@ export function useMcpBridge(handlers: McpHandlers) {
           const updates: Args[] = args.sub_masks ?? [];
           for (const u of updates) if (!existing.subMasks.some((sm: SubMask) => sm.id === u.id)) fail(`Unknown sub-mask id: ${u.id}`);
           const maskCurves = args.adjustments ? syncCurvePatch(existing.adjustments, args.adjustments) : undefined;
+          // Fractions to pixels before the store is touched (the conversion is asynchronous).
+          const converted = new Map<string, { params?: Args; lines?: any[] }>();
+          for (const u of updates) {
+            const type = existing.subMasks.find((sm: SubMask) => sm.id === u.id)!.type;
+            converted.set(u.id, {
+              ...(u.params ? { params: await toPixelParams(type, u.params, dim) } : {}),
+              ...(u.add_lines ? { lines: await toLines(u.add_lines, dim) } : {}),
+            });
+          }
           setMasks((masks) =>
             masks.map((m) => {
               if (m.id !== args.mask_id) return m;
@@ -2364,8 +1643,9 @@ export function useMcpBridge(handlers: McpHandlers) {
                   const u = updates.find((x) => x.id === sm.id);
                   if (!u) return sm;
                   let parameters = sm.parameters;
-                  if (u.params) parameters = { ...parameters, ...toPixelParams(sm.type, u.params, dim) };
-                  if (u.add_lines) parameters = { ...parameters, lines: [...(parameters?.lines ?? []), ...toLines(u.add_lines, dim)] };
+                  const c = converted.get(sm.id)!;
+                  if (c.params) parameters = { ...parameters, ...c.params };
+                  if (c.lines) parameters = { ...parameters, lines: [...(parameters?.lines ?? []), ...c.lines] };
                   if (u.clear_lines) parameters = { ...parameters, lines: [] };
                   return {
                     ...sm,
@@ -2464,18 +1744,15 @@ export function useMcpBridge(handlers: McpHandlers) {
           if (!reference) fail('reference must name an image');
           const adjustments = await adjustmentsFor(reference);
           const bitmap = await render(reference, adjustments, 640);
-          const small = smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, MATCH_SIDE);
-          const smallData = (small.getContext('2d') as CanvasRenderingContext2D).getImageData(0, 0, small.width, small.height).data;
-          const look = lookOf(smallData, small.width * small.height);
-          const palette = paletteOf(smallData, small.width * small.height);
+          const reading = await readPixels(pixelsOf(smallCanvas(bitmap, 0, 0, bitmap.width, bitmap.height, MATCH_SIDE)));
           const { canvas, ctx } = canvasFrom(bitmap.width, bitmap.height);
           ctx.drawImage(bitmap, 0, 0);
           bitmap.close();
           return {
             reference: relPath(root, reference),
-            palette: paletteNumbers(palette),
-            palette_in_words: describePalette(palette),
-            tone: { ...lookNumbers(look), description: describeLook(look) },
+            palette: reading.palette_numbers,
+            palette_in_words: reading.palette_words,
+            tone: { ...reading.look_numbers, description: reading.look_words },
             how_to_read:
               'LOOK AT THE PICTURE FIRST, then use the numbers. palette is what makes a grade: whites and blacks are measured on near-neutral pixels, so their cast is the cast of the light and of the grade, not of the objects. cast is [warm, green]: warm is red minus blue (positive orange, negative blue), green is green above the red-blue average (negative magenta). colours lists each colour family the editor can adjust (reds, oranges, yellows, greens, aquas, blues, purples, magentas): share of the coloured area, saturation, luminance and average hue in degrees. tone.cast per zone reads the objects too (a field makes the midtones green), so do not copy it. Read how the reference was made, write the recipe in photographic terms, then work photo by photo with compare_to_reference and style_photo.',
             jpeg: await canvasJpeg(canvas),
@@ -2512,11 +1789,11 @@ export function useMcpBridge(handlers: McpHandlers) {
             path: relPath(root, image.path),
             reference: relPath(root, reference),
             ...(wantsChange ? { applied: { reset: args.reset === true, patch: args.patch ?? {}, saved: saved?.saved === true, ...(saved?.clamped ? { clamped: saved.clamped } : {}), ...(saved?.save_problem ? { problem: saved.save_problem } : {}) } } : {}),
-            reference_palette: paletteNumbers(ref.palette),
-            ...(wantsChange ? { before_palette: paletteNumbers(before.palette) } : {}),
-            palette: paletteNumbers(after.palette),
-            tone: { reference: lookNumbers(ref.look), photo: lookNumbers(after.look) },
-            to_get_closer: adviceFor(after.palette, ref.palette),
+            reference_palette: ref.palette_numbers,
+            ...(wantsChange ? { before_palette: before.palette_numbers } : {}),
+            palette: after.palette_numbers,
+            tone: { reference: ref.look_numbers, photo: after.look_numbers },
+            to_get_closer: await calc<string[]>('advice', { photo: after.palette, reference: ref.palette }),
             how_to_read:
               'The picture shows the reference, then (after a change) the photo before, then the photo now. Judge it by eye as a photographer would: do the whites and blacks feel like the reference, are the colours as pleasant, does it still look like a natural photo of this scene and this light and not a filter? to_get_closer lists measured differences as suggestions, not orders: some do not apply to this photo (a night flash photo is not golden hour). Hue sliders: check the direction in the picture.',
             jpeg: await contactSheet(items, 480),
@@ -2550,9 +1827,9 @@ export function useMcpBridge(handlers: McpHandlers) {
           }
           return {
             reference: relPath(root, reference),
-            reference_palette: paletteNumbers(ref.palette),
+            reference_palette: ref.palette_numbers,
             photos: rows,
-            consistency: spreadOf(looks),
+            consistency: await calc('spread', { looks }),
             how_to_read: 'One sheet: the reference first, then each photo as it is now, numbered like photos. Look for photos that break the set: whites or blacks of another colour, a colour that stands out, one much brighter or darker than its neighbours of the same scene. Fix those with style_photo.',
             jpeg: await contactSheet(sheet, paths.length <= 6 ? 400 : paths.length <= 12 ? 320 : 280),
           };
@@ -2575,7 +1852,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           const inner: JobCtx | undefined = job && { ...job, report: () => {} };
 
           const refAdjustments = await adjustmentsFor(reference);
-          const refLook = await lookAt(reference, refAdjustments, MATCH_SIDE);
+          const refReading = await readAt(reference, refAdjustments, MATCH_SIDE);
+          const refLook = refReading.look;
           const mix: Mix = {
             tone: groups.has('tone') ? strength : 0,
             color: groups.has('color') ? strength : 0,
@@ -2585,7 +1863,7 @@ export function useMcpBridge(handlers: McpHandlers) {
 
           // First every photo is measured as it is (with the sliders this tool owns at zero), so the targets and
           // the coherence pull can be decided on the whole set before any photo is changed.
-          type Item = { path: string; label: string; image: ImageFile; neutral: Adjustments; own: Look };
+          type Item = { path: string; label: string; image: ImageFile; neutral: Adjustments; own: Look; ownBrief: Brief };
           const items: Item[] = [];
           const results: Args[] = [];
           let stopped = false;
@@ -2598,13 +1876,14 @@ export function useMcpBridge(handlers: McpHandlers) {
             try {
               const image = entryFor(p);
               const neutral = withoutStyle(await adjustmentsFor(image.path), groups);
-              items.push({ path: p, label, image, neutral, own: await lookAt(image.path, neutral, MATCH_SIDE) });
+              const own = await readAt(image.path, neutral, MATCH_SIDE);
+              items.push({ path: p, label, image, neutral, own: own.look, ownBrief: own.brief });
             } catch (e) {
               results.push({ path: label, ok: false, error: e instanceof Error ? e.message : String(e) });
             }
             job?.report({ phase: 'measuring', done: items.length + results.length, total: paths.length, last: label });
           }
-          const targets = coherent(items.map((it) => targetFor(it.own, refLook, mix)), mixing);
+          const { targets, briefs } = await calc<{ targets: Targets[]; briefs: Brief[] }>('targets', { owns: items.map((it) => it.own), reference: refLook, mix, coherence: mixing });
 
           const afters: Look[] = [];
           const sheet: Array<{ label: string; canvas: HTMLCanvasElement }> = [];
@@ -2624,13 +1903,13 @@ export function useMcpBridge(handlers: McpHandlers) {
             }
             const it = items[n];
             try {
-              const solved = await solveStyle(it.image, it.neutral, it.own, targets[n], groups);
+              const solved = await solveStyle(it.image, it.neutral, targets[n], groups);
               const row: Args = {
                 path: it.label,
                 ok: true,
-                before: brief(it.own),
-                target: brief(targets[n]),
-                after: brief(solved.look),
+                before: it.ownBrief,
+                target: briefs[n],
+                after: solved.brief,
                 adjustments: solved.patch,
                 rounds: solved.rounds,
               };
@@ -2663,8 +1942,8 @@ export function useMcpBridge(handlers: McpHandlers) {
           const jpeg = sheet.length > 1 ? await contactSheet(sheet) : undefined;
           return {
             reference: relPath(root, reference),
-            reference_look: brief(refLook),
-            reference_description: describeLook(refLook),
+            reference_look: refReading.brief,
+            reference_description: refReading.look_words,
             settings: { strength, coherence: mixing, what: [...groups], dry_run: dryRun },
             photos: paths.length,
             done: ok.length,
@@ -2673,7 +1952,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             ...(stopped ? { cancelled: true, not_started: paths.length - results.length } : {}),
             // How much the set agrees: standard deviation of the figures that make a gallery consistent.
             consistency: afters.length > 1
-              ? { before: spreadOf(items.map((it) => it.own)), after: spreadOf(afters), note: 'lower is more consistent; brightness is in levels (0-255), warmth and green in colour units, saturation in points' }
+              ? { before: await calc('spread', { looks: items.map((it) => it.own) }), after: await calc('spread', { looks: afters }), note: 'lower is more consistent; brightness is in levels (0-255), warmth and green in colour units, saturation in points' }
               : undefined,
             results,
             ...(jpeg ? { jpeg } : {}),
@@ -2777,7 +2056,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             }
             job?.report({ done: rows.length, total: paths.length, last: rows[rows.length - 1].path }, rows.slice(-3));
           }
-          const ranked = rankAssessments(rows, wantFaces ? ASSESS_SIDE_FACES : ASSESS_SIDE);
+          const ranked = await rankAssessments(rows, wantFaces ? ASSESS_SIDE_FACES : ASSESS_SIDE);
           const byStars: Record<string, string[]> = { '5': [], '4': [], '3': [], '2': [], '1': [] };
           for (const r of ranked.ok) byStars[String(r.stars)].push(r.path);
           const suspects = ranked.ok
@@ -2845,7 +2124,7 @@ export function useMcpBridge(handlers: McpHandlers) {
           if (args.mask_id) {
             const { base, overlay } = await overlayParts(image.path, args.mask_id, maxDim);
             bitmap = base;
-            out.mask = maskReport(base, overlay);
+            out.mask = await maskReport(base, overlay);
             overlay?.close();
           } else {
             const adjustments = await adjustmentsFor(image.path);
@@ -2864,8 +2143,9 @@ export function useMcpBridge(handlers: McpHandlers) {
           }
           const small = smallCanvas(bitmap, sx, sy, sw, sh, 640);
           out.region = r ?? null;
-          out.stats = statsOf(small);
-          out.luma_grid_3x3 = lumaGrid(small);
+          const m = await measurePixels(pixelsOf(small), null, false, { grid: true });
+          out.stats = m.stats;
+          out.luma_grid_3x3 = m.grid;
           bitmap.close();
           return out;
         }
@@ -2889,8 +2169,9 @@ export function useMcpBridge(handlers: McpHandlers) {
             const canvas = regionPixels(res, res.bitmap);
             res.bitmap.close();
             const row: Record<string, any> = { ...res.info };
-            row.stats = statsOf(canvas, res.weights, res.invert);
-            row.detail = regionDetail(canvas, res.weights, res.invert);
+            const m = await measurePixels(pixelsOf(canvas), res.weights, res.invert, { detail: true });
+            row.stats = m.stats;
+            row.detail = m.detail;
             if (n === 0) scopeInput = { canvas, weights: res.weights, invert: res.invert };
             if (!row.stats) row.warning = row.warning ?? 'no pixels in this region';
             rows.push(row);
@@ -2918,7 +2199,7 @@ export function useMcpBridge(handlers: McpHandlers) {
             note: 'exposure_stops is linear light against middle grey (0); hue_deg is the Lab hue of the median colour (skin sits near 40-70)',
           };
           if (scopeNames.length && scopeInput) {
-            const drawn = drawScopes(scopeInput.canvas, scopeInput.weights, scopeInput.invert, scopeNames);
+            const drawn = await drawScopes(scopeInput.canvas, scopeInput.weights, scopeInput.invert, scopeNames);
             if (!drawn) {
               result.scopes_warning = 'the first region has no pixels, so no scopes were drawn';
             } else {
@@ -2946,7 +2227,7 @@ export function useMcpBridge(handlers: McpHandlers) {
 
           type Metric = 'luma_p50' | 'stops' | 'warm' | 'green' | 'saturation';
           type Reading = Record<Metric, number>;
-          type Slot = { key: string; maskId: string | null; knob: Knob; make: (value: number) => Knob; start: number; digits: number; limit: [number, number] };
+          type Slot = { key: string; maskId: string | null; knob: Knob; start: number; digits: number; limit: [number, number] };
           type Goal = { metric: Metric; label: string; want: number | null; vs?: { step: string; delta: number }; tol: number; slot: Slot };
           type Planned = { name: string; res: Awaited<ReturnType<typeof resolveRegion>>; goals: Goal[]; slots: Slot[]; deps: Planned[]; info: Record<string, any> };
 
@@ -2987,8 +2268,7 @@ export function useMcpBridge(handlers: McpHandlers) {
               }
               taken.add(id);
               const start = applyTo === 'global' ? Number((live as any)[key] ?? 0) : Number((findMask(applyTo).adjustments as any)?.[key] ?? 0);
-              const make = (value: number) => new Knob(value, limit[0], limit[1], gain, maxStep);
-              const slot: Slot = { key, maskId: applyTo === 'global' ? null : applyTo, knob: make(start), make, start, digits, limit };
+              const slot: Slot = { key, maskId: applyTo === 'global' ? null : applyTo, knob: knob(start, limit[0], limit[1], gain, maxStep), start, digits, limit };
               slots.push(slot);
               return slot;
             };
@@ -3050,8 +2330,7 @@ export function useMcpBridge(handlers: McpHandlers) {
                   frames.set(p.res.kind, bitmap);
                 }
                 const canvas = regionPixels(p.res, bitmap);
-                const st = statsOf(canvas, p.res.weights, p.res.invert);
-                const dt = regionDetail(canvas, p.res.weights, p.res.invert);
+                const { stats: st, detail: dt } = await measurePixels(pixelsOf(canvas), p.res.weights, p.res.invert, { detail: true });
                 if (!st || !dt) fail(`"${p.name}": the region has no pixels, so there is nothing to measure`);
                 const [r, g, b] = st!.mean_rgb;
                 readings.set(p, { luma_p50: st!.luminance.p50, stops: dt!.exposure_stops, warm: st!.warm_minus_cool, green: g - (r + b) / 2, saturation: st!.saturation_pct });
@@ -3063,35 +2342,28 @@ export function useMcpBridge(handlers: McpHandlers) {
           };
           const goalWant = (g: Goal, readings: Map<Planned, Reading>) => (g.vs ? readings.get(byName(g.vs.step))!.stops + g.vs.delta : (g.want as number));
 
-          // Brings one step to its targets: measure, nudge, measure again. The best round is kept, not the last.
+          // Brings one step to its targets: measure, nudge, measure again. Each round is decided in Rust (mcp_calc
+          // grade_round), which keeps the best round and, when the loop ends, leaves the sliders at its values.
+          type GradeOutcome = { slots: Array<{ key: string; knob: Knob }>; best: unknown; done: boolean; reached: boolean };
           const solve = async (p: Planned) => {
             const needs = [p, ...p.deps];
-            let best: { score: number; values: number[] } | null = null;
+            let best: unknown = null;
             let rounds = 0;
             let reached = false;
             for (let round = 0; round < maxRounds; round++) {
               const readings = await measure(needs, candidate());
               rounds++;
               const mine = readings.get(p)!;
-              const errs = p.goals.map((g) => ({ g, got: mine[g.metric], want: goalWant(g, readings) }));
-              const score = errs.reduce((a, e) => a + Math.abs(e.got - e.want) / e.g.tol, 0);
-              if (!best || score < best.score) best = { score, values: p.slots.map((x) => x.knob.value) };
-              if (errs.every((e) => Math.abs(e.got - e.want) <= e.g.tol)) {
-                reached = true;
+              const goals = p.goals.map((g) => ({ slot: p.slots.indexOf(g.slot), got: mine[g.metric], want: goalWant(g, readings), tol: g.tol }));
+              const slots = p.slots.map((x) => ({ key: x.key, knob: x.knob }));
+              const out = await calc<GradeOutcome>('grade_round', { slots, goals, best, round, max_rounds: maxRounds });
+              out.slots.forEach((x, i) => (p.slots[i].knob = x.knob));
+              best = out.best;
+              if (out.done) {
+                reached = out.reached;
                 break;
               }
-              if (round === maxRounds - 1) break;
-              const exposure = p.slots.find((x) => x.key === 'exposure');
-              const before = exposure?.knob.value ?? 0;
-              for (const e of errs) if (e.g.slot.key === 'exposure') e.g.slot.knob.step(e.got, e.want);
-              // The colour sliders only learn their own response when exposure did not move much in the same step.
-              const calm = Math.abs((exposure?.knob.value ?? 0) - before) < 0.3;
-              for (const e of errs) if (e.g.slot.key !== 'exposure') e.g.slot.knob.step(e.got, e.want, 0.65, calm);
             }
-            const keep = best!;
-            p.slots.forEach((slot, i) => {
-              if (slot.knob.value !== keep.values[i]) slot.knob = slot.make(keep.values[i]);
-            });
             return { rounds, reached };
           };
 

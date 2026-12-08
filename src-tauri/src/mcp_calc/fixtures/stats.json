@@ -1,0 +1,321 @@
+{
+ "width": 96,
+ "height": 72,
+ "stats": {
+  "mean_rgb": [
+   123.6,
+   145.9,
+   135.5
+  ],
+  "luminance": {
+   "mean": 140,
+   "p5": 77,
+   "p50": 128,
+   "p95": 230
+  },
+  "clipped_shadows_pct": 0.8,
+  "clipped_highlights_pct": 0.8,
+  "saturation_pct": 45.9,
+  "warm_minus_cool": -11.9,
+  "note": "color balance cool (blue above red)"
+ },
+ "stats_inside": {
+  "mean_rgb": [
+   201.1,
+   206.4,
+   203
+  ],
+  "luminance": {
+   "mean": 205,
+   "p5": 109,
+   "p50": 222,
+   "p95": 235
+  },
+  "clipped_shadows_pct": 0,
+  "clipped_highlights_pct": 0,
+  "saturation_pct": 14.3,
+  "warm_minus_cool": -1.9,
+  "note": "color balance neutral"
+ },
+ "stats_outside": {
+  "mean_rgb": [
+   106.7,
+   132.7,
+   120.9
+  ],
+  "luminance": {
+   "mean": 126,
+   "p5": 70,
+   "p50": 125,
+   "p95": 219
+  },
+  "clipped_shadows_pct": 1,
+  "clipped_highlights_pct": 1,
+  "saturation_pct": 52.8,
+  "warm_minus_cool": -14.2,
+  "note": "color balance cool (blue above red)"
+ },
+ "detail": {
+  "luma_hist_pct": [
+   1.2,
+   0.7,
+   0.6,
+   0.4,
+   0.2,
+   0,
+   0,
+   0.5,
+   0.8,
+   0.9,
+   1.2,
+   0.8,
+   2.2,
+   7.1,
+   15.5,
+   18.6,
+   15.4,
+   7.9,
+   3.5,
+   0.9,
+   0.7,
+   0.2,
+   0,
+   0,
+   0.2,
+   0.4,
+   2.5,
+   6.9,
+   7.1,
+   2.4,
+   0.1,
+   0.9
+  ],
+  "luma_hist_note": "32 equal bins from black to white, percent of the region",
+  "channels": {
+   "r": {
+    "p5": 50,
+    "p50": 105,
+    "p95": 232
+   },
+   "g": {
+    "p5": 39,
+    "p50": 138,
+    "p95": 229
+   },
+   "b": {
+    "p5": 27,
+    "p50": 179,
+    "p95": 237
+   }
+  },
+  "exposure_stops": 0.8,
+  "median_lab": {
+   "L": 54.9,
+   "a": 2,
+   "b": -3
+  },
+  "chroma": 3.6,
+  "hue_deg": 303.7
+ },
+ "detail_inside": {
+  "luma_hist_pct": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0.2,
+   0.2,
+   0.6,
+   0.5,
+   0.4,
+   1,
+   3.5,
+   3.9,
+   2,
+   1.6,
+   1.7,
+   1.5,
+   0.5,
+   0.4,
+   0.1,
+   0,
+   0.1,
+   0.5,
+   0.6,
+   8.8,
+   29.3,
+   30.7,
+   11.7,
+   0,
+   0
+  ],
+  "luma_hist_note": "32 equal bins from black to white, percent of the region",
+  "channels": {
+   "r": {
+    "p5": 66,
+    "p50": 222,
+    "p95": 237
+   },
+   "g": {
+    "p5": 129,
+    "p50": 222,
+    "p95": 234
+   },
+   "b": {
+    "p5": 40,
+    "p50": 228,
+    "p95": 241
+   }
+  },
+  "exposure_stops": 1.9,
+  "median_lab": {
+   "L": 88.6,
+   "a": 1,
+   "b": -3
+  },
+  "chroma": 3.2,
+  "hue_deg": 288.4
+ },
+ "detail_outside": {
+  "luma_hist_pct": [
+   1.4,
+   0.9,
+   0.7,
+   0.5,
+   0.2,
+   0,
+   0,
+   0.5,
+   0.9,
+   1,
+   1.3,
+   0.9,
+   2.4,
+   7.9,
+   18.1,
+   22.2,
+   18.4,
+   9.3,
+   4,
+   1,
+   0.8,
+   0.2,
+   0,
+   0,
+   0.2,
+   0.3,
+   1.2,
+   2,
+   1.9,
+   0.4,
+   0.1,
+   1.1
+  ],
+  "luma_hist_note": "32 equal bins from black to white, percent of the region",
+  "channels": {
+   "r": {
+    "p5": 48,
+    "p50": 98,
+    "p95": 226
+   },
+   "g": {
+    "p5": 32,
+    "p50": 135,
+    "p95": 218
+   },
+   "b": {
+    "p5": 25,
+    "p50": 170,
+    "p95": 227
+   }
+  },
+  "exposure_stops": 0.5,
+  "median_lab": {
+   "L": 53.7,
+   "a": 3,
+   "b": -1
+  },
+  "chroma": 3.2,
+  "hue_deg": 341.6
+ },
+ "grid": [
+  [
+   129,
+   119,
+   141
+  ],
+  [
+   126,
+   210,
+   114
+  ],
+  [
+   102,
+   197,
+   127
+  ]
+ ],
+ "grid_tiny": [
+  [
+   113,
+   116,
+   0
+  ],
+  [
+   108,
+   231,
+   0
+  ],
+  [
+   0,
+   0,
+   0
+  ]
+ ],
+ "coverage": {
+  "coverage_pct": 17.9,
+  "empty": false,
+  "bbox": {
+   "x": 0.292,
+   "y": 0.361,
+   "width": 0.417,
+   "height": 0.472
+  },
+  "centroid": {
+   "x": 0.5,
+   "y": 0.6
+  }
+ },
+ "weights_hash": 3716526978,
+ "coverage_empty": {
+  "coverage_pct": 0,
+  "empty": true,
+  "bbox": null,
+  "centroid": null
+ },
+ "incomplete": [
+  {
+   "kind": "none",
+   "incomplete": false
+  },
+  {
+   "kind": "right",
+   "incomplete": true
+  },
+  {
+   "kind": "bottom",
+   "incomplete": true
+  },
+  {
+   "kind": "all",
+   "incomplete": false
+  },
+  {
+   "kind": "right",
+   "incomplete": true
+  }
+ ]
+}

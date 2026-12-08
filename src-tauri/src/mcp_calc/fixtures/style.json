@@ -1,0 +1,1001 @@
+{
+ "runs": [
+  {
+   "base": {
+    "p5": 12,
+    "p25": 60,
+    "p50": 95,
+    "p75": 140,
+    "p95": 210,
+    "sat": 30,
+    "mids": [
+     6,
+     -2
+    ],
+    "dsh": [
+     -4,
+     1
+    ],
+    "dhi": [
+     5,
+     0
+    ]
+   },
+   "groups": [
+    "tone"
+   ],
+   "target": {
+    "p5": 18.4,
+    "p25": 68,
+    "p50": 115,
+    "p75": 164,
+    "p95": 222,
+    "saturation": 25.2,
+    "mids": [
+     7.6,
+     -1.2
+    ],
+    "dShadows": [
+     -6.4,
+     1.8
+    ],
+    "dHighlights": [
+     5.4,
+     -0.8
+    ]
+   },
+   "trace": [
+    {
+     "exposure": 0,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": 0.37,
+     "contrast": 12,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": 0.57,
+     "contrast": 24,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": 0.68,
+     "contrast": 30,
+     "highlights": -12,
+     "blacks": 0
+    }
+   ],
+   "solved": {
+    "patch": {
+     "exposure": 0.68,
+     "contrast": 30,
+     "highlights": -12,
+     "blacks": 0
+    },
+    "look": {
+     "luma": {
+      "p5": 17,
+      "p25": 69,
+      "p50": 111,
+      "p75": 163,
+      "p95": 228
+     },
+     "saturation": 31.02,
+     "shadows": [
+      2.5440000000000005,
+      -1
+     ],
+     "mids": [
+      6.5440000000000005,
+      -2
+     ],
+     "highlights": [
+      11.544,
+      -2
+     ]
+    },
+    "rounds": 4,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 17,
+    "brightness_p50": 111,
+    "highlights_p95": 228,
+    "warm": 6.5,
+    "green": -2,
+    "saturation_pct": 31
+   },
+   "brief_target": {
+    "shadows_p5": 18,
+    "brightness_p50": 115,
+    "highlights_p95": 222,
+    "warm": 7.6,
+    "green": -1.2,
+    "saturation_pct": 25.2
+   }
+  },
+  {
+   "base": {
+    "p5": 12,
+    "p25": 60,
+    "p50": 95,
+    "p75": 140,
+    "p95": 210,
+    "sat": 30,
+    "mids": [
+     6,
+     -2
+    ],
+    "dsh": [
+     -4,
+     1
+    ],
+    "dhi": [
+     5,
+     0
+    ]
+   },
+   "groups": [
+    "tone",
+    "color",
+    "grading",
+    "saturation"
+   ],
+   "target": {
+    "p5": 18.4,
+    "p25": 68,
+    "p50": 115,
+    "p75": 164,
+    "p95": 222,
+    "saturation": 25.2,
+    "mids": [
+     7.6,
+     -1.2
+    ],
+    "dShadows": [
+     -6.4,
+     1.8
+    ],
+    "dHighlights": [
+     5.4,
+     -0.8
+    ]
+   },
+   "trace": [
+    {
+     "exposure": 0,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 0,
+     "tint": 0,
+     "saturation": 0,
+     "vibrance": 0,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": 0.37,
+     "contrast": 12,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -12,
+     "vibrance": -6,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": 0.57,
+     "contrast": 24,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -18,
+     "vibrance": -9,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": 0.68,
+     "contrast": 30,
+     "highlights": -12,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -23,
+     "vibrance": -11,
+     "colorGrading": {
+      "shadows": {
+       "hue": 189,
+       "saturation": 19.8
+      },
+      "highlights": {
+       "hue": 323,
+       "saturation": 4.1
+      }
+     }
+    },
+    {
+     "exposure": 0.77,
+     "contrast": 32,
+     "highlights": -12,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -23,
+     "vibrance": -12,
+     "colorGrading": {
+      "shadows": {
+       "hue": 55,
+       "saturation": 20
+      },
+      "highlights": {
+       "hue": 241,
+       "saturation": 4.2
+      }
+     }
+    },
+    {
+     "exposure": 0.83,
+     "contrast": 33,
+     "highlights": 8,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -22,
+     "vibrance": -11,
+     "colorGrading": {
+      "shadows": {
+       "hue": 271,
+       "saturation": 13.2
+      },
+      "highlights": {
+       "hue": 232,
+       "saturation": 1.4
+      }
+     }
+    },
+    {
+     "exposure": 0.88,
+     "contrast": 33,
+     "highlights": -12,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -23,
+     "vibrance": -12,
+     "colorGrading": {
+      "shadows": {
+       "hue": 216,
+       "saturation": 9.2
+      },
+      "highlights": {
+       "hue": 293,
+       "saturation": 0.7
+      }
+     }
+    }
+   ],
+   "solved": {
+    "patch": {
+     "exposure": 0.88,
+     "contrast": 33,
+     "highlights": -12,
+     "blacks": 0,
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -23,
+     "vibrance": -12,
+     "colorGrading": {
+      "shadows": {
+       "hue": 216,
+       "saturation": 9.2
+      },
+      "highlights": {
+       "hue": 293,
+       "saturation": 0.7
+      }
+     }
+    },
+    "look": {
+     "luma": {
+      "p5": 18,
+      "p25": 71,
+      "p50": 114,
+      "p75": 167,
+      "p95": 232
+     },
+     "saturation": 25.66,
+     "shadows": [
+      -2.8946607134245648,
+      -3.5445745926544507
+     ],
+     "mids": [
+      7.803999999999999,
+      -1.3
+     ],
+     "highlights": [
+      13.050160610948241,
+      -1.6866120384500252
+     ]
+    },
+    "rounds": 7,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 18,
+    "brightness_p50": 114,
+    "highlights_p95": 232,
+    "warm": 7.8,
+    "green": -1.3,
+    "saturation_pct": 25.7
+   },
+   "brief_target": {
+    "shadows_p5": 18,
+    "brightness_p50": 115,
+    "highlights_p95": 222,
+    "warm": 7.6,
+    "green": -1.2,
+    "saturation_pct": 25.2
+   }
+  },
+  {
+   "base": {
+    "p5": 12,
+    "p25": 60,
+    "p50": 95,
+    "p75": 140,
+    "p95": 210,
+    "sat": 30,
+    "mids": [
+     6,
+     -2
+    ],
+    "dsh": [
+     -4,
+     1
+    ],
+    "dhi": [
+     5,
+     0
+    ]
+   },
+   "groups": [
+    "color",
+    "saturation"
+   ],
+   "target": {
+    "p5": 18.4,
+    "p25": 68,
+    "p50": 115,
+    "p75": 164,
+    "p95": 222,
+    "saturation": 25.2,
+    "mids": [
+     7.6,
+     -1.2
+    ],
+    "dShadows": [
+     -6.4,
+     1.8
+    ],
+    "dHighlights": [
+     5.4,
+     -0.8
+    ]
+   },
+   "trace": [
+    {
+     "temperature": 0,
+     "tint": 0,
+     "saturation": 0,
+     "vibrance": 0
+    },
+    {
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -12,
+     "vibrance": -6
+    }
+   ],
+   "solved": {
+    "patch": {
+     "temperature": 1,
+     "tint": -1,
+     "saturation": -12,
+     "vibrance": -6
+    },
+    "look": {
+     "luma": {
+      "p5": 12,
+      "p25": 60,
+      "p50": 95,
+      "p75": 140,
+      "p95": 210
+     },
+     "saturation": 27.06,
+     "shadows": [
+      3.0999999999999996,
+      -0.30000000000000004
+     ],
+     "mids": [
+      7.1,
+      -1.3
+     ],
+     "highlights": [
+      12.1,
+      -1.3
+     ]
+    },
+    "rounds": 2,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 12,
+    "brightness_p50": 95,
+    "highlights_p95": 210,
+    "warm": 7.1,
+    "green": -1.3,
+    "saturation_pct": 27.1
+   },
+   "brief_target": {
+    "shadows_p5": 18,
+    "brightness_p50": 115,
+    "highlights_p95": 222,
+    "warm": 7.6,
+    "green": -1.2,
+    "saturation_pct": 25.2
+   }
+  },
+  {
+   "base": {
+    "p5": 30,
+    "p25": 90,
+    "p50": 150,
+    "p75": 190,
+    "p95": 246,
+    "sat": 18,
+    "mids": [
+     -10,
+     4
+    ],
+    "dsh": [
+     3,
+     -2
+    ],
+    "dhi": [
+     -2,
+     3
+    ]
+   },
+   "groups": [
+    "tone"
+   ],
+   "target": {
+    "p5": 22,
+    "p25": 74,
+    "p50": 126,
+    "p75": 174,
+    "p95": 231.6,
+    "saturation": 22.8,
+    "mids": [
+     4.4,
+     0
+    ],
+    "dShadows": [
+     -2.2,
+     0
+    ],
+    "dHighlights": [
+     1.2000000000000002,
+     1
+    ]
+   },
+   "trace": [
+    {
+     "exposure": 0,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": -0.45,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": -0.74,
+     "contrast": 4,
+     "highlights": 0,
+     "blacks": 0
+    },
+    {
+     "exposure": -1,
+     "contrast": 7,
+     "highlights": 0,
+     "blacks": 0
+    }
+   ],
+   "solved": {
+    "patch": {
+     "exposure": -1,
+     "contrast": 7,
+     "highlights": 0,
+     "blacks": 0
+    },
+    "look": {
+     "luma": {
+      "p5": 19,
+      "p25": 71,
+      "p50": 130,
+      "p75": 169,
+      "p95": 223
+     },
+     "saturation": 16.5,
+     "shadows": [
+      -7.800000000000001,
+      2
+     ],
+     "mids": [
+      -10.8,
+      4
+     ],
+     "highlights": [
+      -12.8,
+      7
+     ]
+    },
+    "rounds": 4,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 19,
+    "brightness_p50": 130,
+    "highlights_p95": 223,
+    "warm": -10.8,
+    "green": 4,
+    "saturation_pct": 16.5
+   },
+   "brief_target": {
+    "shadows_p5": 22,
+    "brightness_p50": 126,
+    "highlights_p95": 232,
+    "warm": 4.4,
+    "green": 0,
+    "saturation_pct": 22.8
+   }
+  },
+  {
+   "base": {
+    "p5": 30,
+    "p25": 90,
+    "p50": 150,
+    "p75": 190,
+    "p95": 246,
+    "sat": 18,
+    "mids": [
+     -10,
+     4
+    ],
+    "dsh": [
+     3,
+     -2
+    ],
+    "dhi": [
+     -2,
+     3
+    ]
+   },
+   "groups": [
+    "tone",
+    "color",
+    "grading",
+    "saturation"
+   ],
+   "target": {
+    "p5": 22,
+    "p25": 74,
+    "p50": 126,
+    "p75": 174,
+    "p95": 231.6,
+    "saturation": 22.8,
+    "mids": [
+     4.4,
+     0
+    ],
+    "dShadows": [
+     -2.2,
+     0
+    ],
+    "dHighlights": [
+     1.2000000000000002,
+     1
+    ]
+   },
+   "trace": [
+    {
+     "exposure": 0,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 0,
+     "tint": 0,
+     "saturation": 0,
+     "vibrance": 0,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": -0.45,
+     "contrast": 0,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 8,
+     "tint": 3,
+     "saturation": 12,
+     "vibrance": 6,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": -0.74,
+     "contrast": 4,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 11,
+     "tint": 5,
+     "saturation": 19,
+     "vibrance": 9,
+     "colorGrading": {
+      "shadows": {
+       "hue": 0,
+       "saturation": 0
+      },
+      "highlights": {
+       "hue": 0,
+       "saturation": 0
+      }
+     }
+    },
+    {
+     "exposure": -1,
+     "contrast": 7,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 13,
+     "tint": 5,
+     "saturation": 22,
+     "vibrance": 11,
+     "colorGrading": {
+      "shadows": {
+       "hue": 186,
+       "saturation": 20
+      },
+      "highlights": {
+       "hue": 354,
+       "saturation": 16.2
+      }
+     }
+    },
+    {
+     "exposure": -1.23,
+     "contrast": 10,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 13,
+     "tint": 6,
+     "saturation": 24,
+     "vibrance": 12,
+     "colorGrading": {
+      "shadows": {
+       "hue": 66,
+       "saturation": 20
+      },
+      "highlights": {
+       "hue": 260,
+       "saturation": 15.5
+      }
+     }
+    },
+    {
+     "exposure": -1.38,
+     "contrast": 10,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 11,
+     "tint": 6,
+     "saturation": 32,
+     "vibrance": 16,
+     "colorGrading": {
+      "shadows": {
+       "hue": 255,
+       "saturation": 11.4
+      },
+      "highlights": {
+       "hue": 248,
+       "saturation": 5.4
+      }
+     }
+    },
+    {
+     "exposure": -1.45,
+     "contrast": 11,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 13,
+     "tint": 5,
+     "saturation": 29,
+     "vibrance": 15,
+     "colorGrading": {
+      "shadows": {
+       "hue": 198,
+       "saturation": 11
+      },
+      "highlights": {
+       "hue": 338,
+       "saturation": 2.5
+      }
+     }
+    }
+   ],
+   "solved": {
+    "patch": {
+     "exposure": -1.45,
+     "contrast": 11,
+     "highlights": 0,
+     "blacks": 0,
+     "temperature": 13,
+     "tint": 5,
+     "saturation": 29,
+     "vibrance": 15,
+     "colorGrading": {
+      "shadows": {
+       "hue": 198,
+       "saturation": 11
+      },
+      "highlights": {
+       "hue": 338,
+       "saturation": 2.5
+      }
+     }
+    },
+    "look": {
+     "luma": {
+      "p5": 17,
+      "p25": 67,
+      "p50": 126,
+      "p75": 166,
+      "p95": 218
+     },
+     "saturation": 22.955,
+     "shadows": [
+      -3.275459511322019,
+      -3.539512162874655
+     ],
+     "mids": [
+      3.1400000000000006,
+      0.5
+     ],
+     "highlights": [
+      3.226163672775272,
+      2.9380901098761316
+     ]
+    },
+    "rounds": 7,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 17,
+    "brightness_p50": 126,
+    "highlights_p95": 218,
+    "warm": 3.1,
+    "green": 0.5,
+    "saturation_pct": 23
+   },
+   "brief_target": {
+    "shadows_p5": 22,
+    "brightness_p50": 126,
+    "highlights_p95": 232,
+    "warm": 4.4,
+    "green": 0,
+    "saturation_pct": 22.8
+   }
+  },
+  {
+   "base": {
+    "p5": 30,
+    "p25": 90,
+    "p50": 150,
+    "p75": 190,
+    "p95": 246,
+    "sat": 18,
+    "mids": [
+     -10,
+     4
+    ],
+    "dsh": [
+     3,
+     -2
+    ],
+    "dhi": [
+     -2,
+     3
+    ]
+   },
+   "groups": [
+    "color",
+    "saturation"
+   ],
+   "target": {
+    "p5": 22,
+    "p25": 74,
+    "p50": 126,
+    "p75": 174,
+    "p95": 231.6,
+    "saturation": 22.8,
+    "mids": [
+     4.4,
+     0
+    ],
+    "dShadows": [
+     -2.2,
+     0
+    ],
+    "dHighlights": [
+     1.2000000000000002,
+     1
+    ]
+   },
+   "trace": [
+    {
+     "temperature": 0,
+     "tint": 0,
+     "saturation": 0,
+     "vibrance": 0
+    },
+    {
+     "temperature": 8,
+     "tint": 3,
+     "saturation": 12,
+     "vibrance": 6
+    },
+    {
+     "temperature": 11,
+     "tint": 5,
+     "saturation": 17,
+     "vibrance": 8
+    }
+   ],
+   "solved": {
+    "patch": {
+     "temperature": 11,
+     "tint": 5,
+     "saturation": 17,
+     "vibrance": 8
+    },
+    "look": {
+     "luma": {
+      "p5": 30,
+      "p25": 90,
+      "p50": 150,
+      "p75": 190,
+      "p95": 246
+     },
+     "saturation": 22.14,
+     "shadows": [
+      5.100000000000001,
+      -1.5
+     ],
+     "mids": [
+      2.1000000000000014,
+      0.5
+     ],
+     "highlights": [
+      0.10000000000000142,
+      3.5
+     ]
+    },
+    "rounds": 3,
+    "missed": []
+   },
+   "brief_look": {
+    "shadows_p5": 30,
+    "brightness_p50": 150,
+    "highlights_p95": 246,
+    "warm": 2.1,
+    "green": 0.5,
+    "saturation_pct": 22.1
+   },
+   "brief_target": {
+    "shadows_p5": 22,
+    "brightness_p50": 126,
+    "highlights_p95": 232,
+    "warm": 4.4,
+    "green": 0,
+    "saturation_pct": 22.8
+   }
+  }
+ ],
+ "knob_trace": [
+  9.75,
+  19.75,
+  29.75,
+  31.568181818181817,
+  31.174242424242422
+ ],
+ "grade_trace": [
+  {
+   "hue": 355,
+   "saturation": 20,
+   "x": 19.93231791080248,
+   "y": -1.6439898730535756
+  },
+  {
+   "hue": 355,
+   "saturation": 20,
+   "x": 19.93651111181108,
+   "y": -1.5923330960051671
+  },
+  {
+   "hue": 353,
+   "saturation": 20,
+   "x": 19.849482869399075,
+   "y": -2.4490875479314265
+  },
+  {
+   "hue": 357,
+   "saturation": 20,
+   "x": 19.972510733086075,
+   "y": -1.0482437773540487
+  }
+ ]
+}
